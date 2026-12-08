@@ -1,0 +1,44 @@
+# Credenciales y secretos locales (mantener solo credentials.example.json)
+credentials.json
+credentials*.json
+!credentials.example.json
+*.env
+.env*
+
+# Caché local y CSVs personales / reportes generados
+track_cache.json
+*.csv
+# Si quieres subir algún CSV de ejemplo anónimo, descomenta la siguiente línea:
+# !samples/*.csv
+
+# Bytecode y cachés de Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Entornos virtuales
+.venv/
+venv/
+env/
+
+# Herramientas de testing, cobertura y linters (ruff, mypy, coverage)
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editores e IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Sistema operativo
+.DS_Store
+Thumbs.db

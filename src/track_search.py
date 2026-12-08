@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import html
+import json
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from src.domain import AuthSession, PlaylistError, SearchEngine, TrackSearchResult
+from src.ports import TrackSearchGateway
+from src.track_normalizer import normalize_artist, normalize_title
+from src.youtube_playlists import raise_for_youtube_http_error
+
+
+def score_official_candidate(
+    candidate_title: str,
+    candidate_channel: str,
+    target_artist: str,
+    target_title: str,
+) -> tuple[int, bool]:
+    """Puntúa resultados de search.list priorizando pistas de audio sobre videoclips."""
+    score = 0
+    title_low = candidate_title.casefold()
+    channel_low = candidate_channel.casefold()
+
+    is_audio = False
+
+    # Preferencia fuerte por pistas oficiales de audio / canales Topic
+    if channel_low.endswith(" - topic"):
+        score += 100
+        is_audio = True
+    if "official audio" in title_low:
+        score += 60
+        is_audio = True
+    elif "audio" in title_low and "video" not in title_low:
+        score += 35
+        is_audio = True
+
+    # Penalización a videoclips, directos y covers (solo fallback si no hay audio)
+    if "official music video" in title_low or "music video" in title_low:
+        score -= 40
+    elif "official video" in title_low:
+        score -= 35
+    if any(word in title_low for word in ("live", "en vivo", "directo", "cover", "karaoke", "reaction")):
+        score -= 50
+
+    # Afinidad de artista y título normalizados
+    norm_target_artist = normalize_artist(target_artist)
+    norm_target_title = normalize_title(target_title)
+    norm_cand_title = normalize_title(candidate_title)
+    norm_cand_channel = normalize_artist(candidate_channel)
+
+    if norm_target_title and norm_target_title in norm_cand_title:
+        score += 30
+    if norm_target_artist and (
+        norm_target_artist in norm_cand_channel or norm_target_artist in norm_cand_title
+    ):
+        score += 25
+
+    return score, is_audio
+
+
+class OfficialYouTubeTrackSearchGateway:
+    """Buscador usando YouTube Data API v3 (search.list, 100 uds/consulta)."""
+
+    SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
+
+    def __init__(self, timeout_seconds: float = 10.0) -> None:
+        self._timeout = timeout_seconds
+
+    def search_track(
+        self, session: AuthSession, artist: str, title: str
+    ) -> TrackSearchResult | None:
+        if not session.active:
+            raise PlaylistError("La sesión no está activa.")
+
+        query = f"{artist} {title}".strip()
+        params = {
+            "part": "snippet",
+            "type": "video",
+            "videoCategoryId": "10",
+            "maxResults": "5",
+            "q": query,
+        }
+        url = f"{self.SEARCH_URL}?{urlencode(params)}"
+        request = Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {session.access_token}",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+
+        try:
+            with urlopen(request, timeout=self._timeout) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            raise_for_youtube_http_error(exc, f"Error al buscar '{artist} - {title}'")
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise PlaylistError(
+                f"Error de red o formato al buscar '{artist} - {title}': {exc}"
+            ) from exc
+
+        return self._pick_best_candidate(payload.get("items", []), artist, title)
+
+    @staticmethod
+    def _pick_best_candidate(
+        items: list[dict[str, Any]], artist: str, title: str
+    ) -> TrackSearchResult | None:
+        best_result: TrackSearchResult | None = None
+        best_score = -10_000
+
+        for item in items:
+            video_id = str(item.get("id", {}).get("videoId", "")).strip()
+            if not video_id:
+                continue
+            snippet = item.get("snippet", {})
+            cand_title = html.unescape(str(snippet.get("title", "")).strip())
+            cand_channel = html.unescape(str(snippet.get("channelTitle", "")).strip())
+
+            score, is_audio = score_official_candidate(
+                cand_title, cand_channel, artist, title
+            )
+            if score > best_score:
+                best_score = score
+                best_result = TrackSearchResult(
+                    video_id=video_id,
+                    title=cand_title,
+                    channel_title=cand_channel,
+                    is_audio=is_audio,
+                    source="official",
+                )
+
+        return best_result
+
+
+class YTMusicTrackSearchGateway:
+    """Buscador con ytmusicapi (0 unidades de cuota). Prioriza 'songs' antes que 'videos'."""
+
+    def __init__(self, client: Any | None = None) -> None:
+        if client is not None:
+            self._client = client
+            return
+        try:
+            from ytmusicapi import YTMusic
+        except ImportError as exc:
+            raise PlaylistError(
+                "Para usar '--search-engine ytmusic' activa tu entorno virtual e instala "
+                "la librería: 'source .venv/bin/activate && pip install ytmusicapi'."
+            ) from exc
+        self._client = YTMusic()
+
+    def search_track(
+        self, session: AuthSession, artist: str, title: str
+    ) -> TrackSearchResult | None:
+        query = f"{artist} {title}".strip()
+
+        # 1. Prioridad absoluta: pistas de audio oficiales (songs)
+        audio_match = self._search_with_filter(query, "songs", is_audio=True, target_artist=artist)
+        if audio_match is not None:
+            return audio_match
+
+        # 2. Fallback: videoclip si no existe pista de audio
+        return self._search_with_filter(query, "videos", is_audio=False, target_artist=artist)
+
+    def _search_with_filter(
+        self, query: str, search_filter: str, is_audio: bool, target_artist: str
+    ) -> TrackSearchResult | None:
+        try:
+            results = self._client.search(query, filter=search_filter, limit=5)
+        except Exception as exc:
+            raise PlaylistError(
+                f"Error en búsqueda ytmusicapi para '{query}': {exc}"
+            ) from exc
+
+        norm_target_artist = normalize_artist(target_artist)
+        fallback: TrackSearchResult | None = None
+
+        for item in results or []:
+            video_id = str(item.get("videoId") or "").strip()
+            if not video_id:
+                continue
+
+            found_title = str(item.get("title") or "").strip()
+            artists_list = item.get("artists") or []
+            artist_names = ", ".join(
+                str(a.get("name", "")).strip()
+                for a in artists_list
+                if isinstance(a, dict) and a.get("name")
+            )
+
+            candidate = TrackSearchResult(
+                video_id=video_id,
+                title=found_title,
+                channel_title=artist_names,
+                is_audio=is_audio,
+                source="ytmusic",
+            )
+
+            if fallback is None:
+                fallback = candidate
+
+            if norm_target_artist and norm_target_artist in normalize_artist(artist_names):
+                return candidate
+
+        return fallback
+
+
+def build_search_gateway(engine: SearchEngine) -> TrackSearchGateway:
+    if engine == SearchEngine.YTMUSIC:
+        return YTMusicTrackSearchGateway()
+    return OfficialYouTubeTrackSearchGateway()

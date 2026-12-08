@@ -1,0 +1,2 @@
+# Dependencia opcional solo para el motor de búsqueda híbrido (--search-engine ytmusic)
+ytmusicapi>=1.0.0
