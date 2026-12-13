@@ -137,7 +137,7 @@ python -m src.cli -c credentials.json import-csv \
 
 ## 6. Errores frecuentes y solución
 
-* **`HTTP 400` al iniciar sesión:** El `refresh_token` ha caducado (pasa a los 7 días si tu app de Google Cloud está en modo *En pruebas*). Genera uno nuevo siguiendo la [Guía de credenciales](CREDENTIALS.md#4-obtener-el-refresh_token-en-oauth-20-playground) y sustitúyelo en `credentials.json`.
+* **`HTTP 400` al iniciar sesión:** El `refresh_token` ha caducado (pasa a los 7 días si tu app de Google Cloud está en modo *En pruebas*) o fue revocado. Sigue los pasos de [Renovar un `refresh_token` caducado](CREDENTIALS.md#6-renovar-un-refresh_token-caducado-http-400) para sustituirlo en `credentials.json` y, si quieres, pasar la app a *En producción*.
 * **`Cuota diaria de YouTube Data API excedida` (`HTTP 403 / quotaExceeded`):** Has alcanzado las 10.000 unidades del día. Espera al reinicio diario (09:00 CET / 08:00 CEST en España) y relanza `import-csv` pasando el archivo `.falladas.csv`.
 * **Error al usar `--search-engine ytmusic` (`ImportError`):** No está activado el entorno virtual o falta el paquete. Ejecuta `source .venv/bin/activate && pip install ytmusicapi`.
 * **Múltiples listas con el mismo nombre:** Si existen dos playlists con el mismo título exacto, `delete-playlist --name` e `import-csv --name` se detendrán mostrando los IDs para evitar operar sobre la lista equivocada. Usa `list-playlists` y `delete-playlist --id` para resolver la duplicidad.

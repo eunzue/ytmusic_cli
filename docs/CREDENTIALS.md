@@ -85,3 +85,28 @@ Si todo es correcto, verás la validación de sesión y el mensaje `Sesión acti
 
 * **No subas nunca `credentials.json` a Git** ni compartas tu `client_secret` o `refresh_token`.
 * Puedes revocar el acceso en cualquier momento desde [Seguridad de tu cuenta de Google](https://myaccount.google.com/permissions).
+
+---
+
+## 6. Renovar un `refresh_token` caducado (`HTTP 400`)
+
+Si al ejecutar el CLI aparece:
+
+```text
+[ERROR] ABORTED: No se pudo obtener el token de acceso OAuth2 (HTTP 400)
+```
+
+el `refresh_token` ha caducado (ocurre cada **7 días** si la app está en modo *En pruebas*) o ha sido revocado. No necesitas crear un nuevo cliente OAuth; solo renovar el token:
+
+1. Abre `credentials.json` para consultar tu `client_id` y `client_secret`.
+2. Entra en [OAuth 2.0 Playground](https://developers.google.com/oauthplayground/), abre la **rueda dentada** (arriba a la derecha), marca **Use your own OAuth credentials** y pega tu `client_id` y `client_secret`.
+3. En **Step 1**, pega `https://www.googleapis.com/auth/youtube`, pulsa **Authorize APIs** e inicia sesión con tu cuenta.
+4. En **Step 2**, pulsa **Exchange authorization code for tokens** y copia el nuevo **Refresh token** (`1//...`).
+5. Sustituye solo el campo `"refresh_token"` en `credentials.json` y verifica la sesión con:
+   ```bash
+   python -m src.cli -c credentials.json
+   ```
+
+### Evitar la caducidad semanal
+
+Si quieres que el token no caduque cada 7 días, ve a **Google Cloud Console → Google Auth Platform → Público** y pulsa **Publicar aplicación**. Después genera un nuevo `refresh_token` con los pasos anteriores para que herede el estado *En producción* (no caduca mientras se use al menos una vez cada 6 meses).
