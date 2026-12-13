@@ -13,6 +13,7 @@ class CachedTrack:
     is_audio: bool
     source: str
     playlists: tuple[str, ...] = ()
+    audio_verified: bool = False
 
 
 class TrackCacheRepository:
@@ -65,6 +66,9 @@ class TrackCacheRepository:
             is_audio=bool(entry.get("is_audio", True)),
             source=str(entry.get("source", "cache")),
             playlists=playlists,
+            audio_verified=bool(
+                entry.get("audio_verified", entry.get("source") == "ytmusic")
+            ),
         )
 
     def put(
@@ -78,6 +82,7 @@ class TrackCacheRepository:
         isrc: str = "",
         playlist_name: str | None = None,
         persist: bool = True,
+        audio_verified: bool = False,
     ) -> None:
         if not canonical_key or not video_id:
             return
@@ -96,6 +101,14 @@ class TrackCacheRepository:
                 merged_playlists.append(clean_pl)
                 merged_playlists.sort(key=str.casefold)
 
+        # No degradar un is_audio ya verificado del mismo video_id
+        was_verified = bool(
+            existing.get("audio_verified", existing.get("source") == "ytmusic")
+        )
+        if existing.get("video_id") == video_id and was_verified and not audio_verified:
+            is_audio = bool(existing.get("is_audio", is_audio))
+            audio_verified = True
+
         self._by_key[canonical_key] = {
             "video_id": video_id,
             "title": title,
@@ -103,6 +116,7 @@ class TrackCacheRepository:
             "is_audio": is_audio,
             "source": source,
             "playlists": merged_playlists,
+            "audio_verified": audio_verified,
         }
         clean_isrc = isrc.strip().upper()
         if clean_isrc:

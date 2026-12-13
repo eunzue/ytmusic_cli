@@ -2,7 +2,15 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from src.domain import AuthSession, Credentials, StepStatus, PlaylistSummary, CreatePlaylistRequest, PlaylistItem, TrackSearchResult
+from src.domain import (
+    AuthSession,
+    CreatePlaylistRequest,
+    Credentials,
+    PlaylistItem,
+    PlaylistSummary,
+    StepStatus,
+    TrackSearchResult,
+)
 
 
 class AuthGateway(Protocol):
@@ -44,4 +52,9 @@ class TrackSearchGateway(Protocol):
     def search_track(
         self, session: AuthSession, artist: str, title: str
     ) -> TrackSearchResult | None:
+        ...
+
+class AudioVerificationGateway(Protocol):
+    def verify_is_audio(self, video_id: str) -> bool | None:
+        """Devuelve True si es pista de audio (ATV), False si es vídeo (OMV/UGC) o None si falla."""
         ...

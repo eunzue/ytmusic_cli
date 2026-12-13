@@ -2,27 +2,28 @@
 
 Herramienta de línea de comandos (CLI) en Python para gestionar listas de reproducción de YouTube Music e importar canciones masivamente desde archivos CSV exportados con [Exportify](https://exportify.net/).
 
-Está diseñada con arquitectura desacoplada (Puertos y Adaptadores), prioridad por la biblioteca estándar de Python (`urllib`), optimización estricta de la cuota diaria de YouTube Data API v3 y soporte opcional para búsqueda sin cuota mediante `ytmusicapi`.
+Está diseñada con arquitectura desacoplada (Puertos y Adaptadores), prioridad por la biblioteca estándar de Python (`urllib`), optimización estricta de la cuota diaria de YouTube Data API v3 y soporte opcional para búsqueda y verificación de audio sin cuota mediante `ytmusicapi`.
 
 ## Documentación detallada
 
-* **[Guía de credenciales OAuth 2.0](docs/CREDENTIALS.md):** Cómo crear el proyecto en Google Cloud, obtener el `refresh_token` con OAuth 2.0 Playground y configurar `credentials.json`.
-* **[Guía de uso y ejemplos](docs/USAGE.md):** Referencia completa de subcomandos, flujos de importación, reintentos tras agotar la cuota y resolución de errores frecuentes.
-* **[Historial de cambios (Changelog)](docs/CHANGELOG.md):** Registro de versiones y funcionalidades incorporadas.
+- **[Guía de credenciales OAuth 2.0](docs/CREDENTIALS.md):** Cómo crear el proyecto en Google Cloud, obtener el `refresh_token` con OAuth 2.0 Playground y configurar `credentials.json`.
+- **[Guía de uso y ejemplos](docs/USAGE.md):** Referencia completa de subcomandos, flujos de importación, reintentos tras agotar la cuota y resolución de errores frecuentes.
+- **[Historial de cambios (Changelog)](docs/CHANGELOG.md):** Registro de versiones y funcionalidades incorporadas.
 
 ---
 
 ## Características principales
 
-* **Gestión completa de listas:** listar en formato tabla (con ordenación), crear y borrar listas por nombre o por ID exacto.
-* **Importación inteligente desde CSV (Exportify):**
-  * Crea la lista automáticamente si no existe o añade temas a una existente.
-  * Precarga en memoria los temas actuales de la lista destino para evitar duplicados antes de gastar cuota.
-  * Genera tres informes CSV en la misma carpeta de origen: `<Lista>.insertadas.csv`, `<Lista>.omitidas.csv` y `<Lista>.falladas.csv` (con columna adicional `Motivo`).
-  * Detecta `quotaExceeded` / `dailyLimitExceeded`, detiene el proceso y vuelca las canciones pendientes a `.falladas.csv` para reanudar al día siguiente.
-* **Caché local persistente (`track_cache.json`):** guarda la relación entre cada canción normalizada (`artista|titulo`), su `ISRC`, su `video_id` y las listas a las que pertenece. Incluye el comando `sync-cache` para indexar toda la cuenta.
-* **Prioridad de audio sobre videoclip:** tanto el buscador oficial como `ytmusicapi` priorizan pistas oficiales de audio (`- Topic` / `songs`) frente a videoclips o directos.
-* **Normalización canónica única:** colapsa ediciones alternativas (*Remastered*, *Live*, *Directo*, *Official Audio*, *Soundtrack*, *Acoustic*) para evitar la misma canción duplicada dentro de una lista.
+- **Gestión completa de listas:** listar en formato tabla (con ordenación), crear y borrar listas por nombre o por ID exacto.
+- **Importación inteligente desde CSV (Exportify):**
+  - Crea la lista automáticamente si no existe o añade temas a una existente.
+  - Precarga en memoria los temas actuales de la lista destino para evitar duplicados antes de gastar cuota.
+  - Genera tres informes CSV en la misma carpeta de origen: `<Lista>.insertadas.csv`, `<Lista>.omitidas.csv` y `<Lista>.falladas.csv` (con columna adicional `Motivo`).
+  - Detecta `quotaExceeded` / `dailyLimitExceeded`, detiene el proceso y vuelca las canciones pendientes a `.falladas.csv` para reanudar al día siguiente.
+- **Caché local persistente (`track_cache.json`):** guarda la relación entre cada canción normalizada (`artista|titulo`), su `ISRC`, su `video_id`, si es pista de audio verificada (`audio_verified`) y las listas a las que pertenece. Incluye `sync-cache` para indexar toda la cuenta y `--verify-audio` para comprobar pistas dudosas con `ytmusicapi` sin gastar cuota de la API oficial.
+- **Estadísticas de listas (`playlist-stats`):** analiza cualquier lista por nombre o ID mostrando total de canciones y únicas, proporción de audio oficial frente a videoclips, porcentaje de clasificación verificada, ranking **Top N** de artistas y detección de duplicados (exactos y versiones alternativas).
+- **Prioridad de audio sobre videoclip:** tanto el buscador oficial como `ytmusicapi` priorizan pistas oficiales de audio (`- Topic` / `songs` / `MUSIC_VIDEO_TYPE_ATV`) frente a videoclips o directos.
+- **Normalización canónica única con soporte Unicode:** colapsa ediciones alternativas (*Remastered*, *Live*, *Directo*, *Official Audio*, *Soundtrack*, *Acoustic*) y elimina diacríticos latinos, preservando caracteres de alfabetos no latinos (japonés, coreano, cirílico, etc.) para evitar falsos duplicados.
 
 ---
 
@@ -34,18 +35,19 @@ El proyecto separa el dominio y los contratos (`Protocol`) de las implementacion
 ytmusic_cli/
 ├── src/
 │   ├── domain.py               # Entidades, enums, excepciones y reglas de negocio
-│   ├── ports.py                # Protocolos (AuthGateway, PlaylistGateway, TrackSearchGateway)
+│   ├── ports.py                # Protocolos (AuthGateway, PlaylistGateway, TrackSearchGateway, AudioVerifier)
 │   ├── config_loader.py        # Carga y validación de credentials.json
 │   ├── google_auth.py          # Flujo OAuth 2.0 (refresh -> access_token)
 │   ├── session_runner.py       # Ciclo de vida de sesión y trazas por consola
 │   ├── youtube_playlists.py    # Adaptador YouTube Data API v3 (playlists y playlistItems)
 │   ├── playlist_presenter.py   # Ordenación y renderizado de tablas ASCII
-│   ├── track_normalizer.py     # Normalización canónica y sanitización de nombres de archivo
+│   ├── playlist_stats.py       # Análisis de estadísticas (audio/vídeo, top artistas y duplicados)
+│   ├── track_normalizer.py     # Normalización canónica Unicode, heurísticas de audio y sanitización
 │   ├── track_cache.py          # Repositorio JSON local (track_cache.json)
-│   ├── track_search.py         # Motores de búsqueda (official y ytmusicapi bajo demanda)
+│   ├── track_search.py         # Motores de búsqueda (official/ytmusicapi) y verificador ATV
 │   ├── playlist_importer.py    # Casos de uso: sync-cache e import-csv
 │   └── cli.py                  # Punto de entrada y definición de subcomandos
-├── tests/                      # Suite de tests unitarios (unittest)
+├── tests/                      # Suite de tests unitarios (unittest, sin conexión externa)
 ├── docs/
 │   ├── CHANGELOG.md            # Historial de versiones
 │   ├── CREDENTIALS.md          # Guía de configuración OAuth 2.0
@@ -66,6 +68,7 @@ YouTube Data API v3 asigna **10.000 unidades/día** (reinicio a medianoche hora 
 | Listar playlists / leer 50 temas | `playlists.list` / `playlistItems.list` | 1 unidad |
 | Crear / borrar playlist / insertar tema | `playlists.*` / `playlistItems.insert` | 50 unidades |
 | Buscar canción (API oficial) | `search.list` | 100 unidades |
+| Verificar audio oficial (`--verify-audio`) | `ytmusicapi` (`get_song`) | 0 unidades |
 
 El motor de búsqueda se elige por ejecución con `--search-engine`:
 
@@ -79,8 +82,8 @@ El motor de búsqueda se elige por ejecución con `--search-engine`:
 
 ## Requisitos e instalación
 
-* **Python 3.10 o superior** (probado en Python 3.12).
-* Cuenta de Google con un proyecto configurado en Google Cloud Console ([ver guía de credenciales](docs/CREDENTIALS.md)).
+- **Python 3.10 o superior** (probado en Python 3.12).
+- Cuenta de Google con un proyecto configurado en Google Cloud Console ([ver guía de credenciales](docs/CREDENTIALS.md)).
 
 ### 1. Clonar o acceder al repositorio
 
@@ -92,7 +95,7 @@ cd /ruta/a/ytmusic_cli
 
 No es necesario instalar ningún paquete externo; el CLI usa únicamente la biblioteca estándar de Python.
 
-### 3. Instalación con entorno virtual (recomendado para usar `--search-engine ytmusic`)
+### 3. Instalación con entorno virtual (recomendado para usar `--search-engine ytmusic` y `--verify-audio`)
 
 ```bash
 python3 -m venv .venv
@@ -111,10 +114,11 @@ cp credentials.example.json credentials.json
 
 *(El archivo `.gitignore` ya excluye `credentials.json`, `.venv/`, `track_cache.json` y los archivos `.csv` para evitar subir secretos o datos locales).*
 
-### 5. Verificar la instalación con los tests
+### 5. Verificar la instalación con los tests y el linter
 
 ```bash
 python -m unittest discover -s tests -v
+ruff check src tests
 ```
 
 ---
@@ -122,15 +126,19 @@ python -m unittest discover -s tests -v
 ## Inicio rápido
 
 1. Configura `credentials.json` siguiendo la [Guía de credenciales](docs/CREDENTIALS.md).
-2. Activa el entorno virtual si vas a usar `ytmusic`:
+2. Activa el entorno virtual si vas a usar `ytmusic` o `--verify-audio`:
    ```bash
    source .venv/bin/activate
    ```
-3. Pobla la caché local con tus listas actuales:
+3. Pobla la caché local con tus listas actuales (opcionalmente verificando pistas dudosas):
    ```bash
-   python -m src.cli -c credentials.json sync-cache
+   python -m src.cli -c credentials.json sync-cache --verify-audio
    ```
-4. Importa un CSV de Exportify:
+4. Consulta estadísticas de una lista (audio/vídeo, Top artistas y duplicados):
+   ```bash
+   python -m src.cli -c credentials.json playlist-stats --name "Mi lista" --top 10
+   ```
+5. Importa un CSV de Exportify:
    ```bash
    python -m src.cli -c credentials.json import-csv \
      --name "Mi lista" \
@@ -154,6 +162,7 @@ El repositorio local almacena dos índices para evitar búsquedas repetidas y ll
       "title": "Dig",
       "artist": "Mudvayne",
       "is_audio": true,
+      "audio_verified": true,
       "source": "ytmusic",
       "playlists": [
         "Favoritas 2000s",
@@ -167,4 +176,5 @@ El repositorio local almacena dos índices para evitar búsquedas repetidas y ll
 }
 ```
 
-* **`by_key`:** Mapea cada clave canónica normalizada (`artista|titulo`) a su `video_id`, metadatos básicos, si corresponde a una pista de audio (`is_audio`), el origen (`account_sync`,
+- **`by_key`:** Mapea cada clave canónica normalizada (`artista|titulo`) a su `video_id`, metadatos básicos, si corresponde a una pista de audio oficial (`is_audio`), si dicha clasificación está confirmada (`audio_verified`, vía canal `- Topic` o `ytmusicapi`), el origen (`account_sync`, `official`, `ytmusic`) y las listas donde aparece.
+- **`by_isrc`:** Índice secundario que enlaza el código `ISRC` de Spotify/Exportify con su clave canónica en `by_key` para acelerar coincidencias exactas.

@@ -46,19 +46,25 @@ _EDITION_PATTERN = re.compile(
     flags=re.IGNORECASE,
 )
 _BRACKET_BLOCK_RE = re.compile(r"[\(\[\{]([^)\]\}]*)[\)\]\}]")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9\s]+")
+_NON_ALNUM_RE = re.compile(r"(?:[^\w\s]|_)+")
+_JAPANESE_VOICING_MARKS = ("\u3099", "\u309a")
 _MULTISPACE_RE = re.compile(r"\s+")
 _INVALID_FILENAME_RE = re.compile(r'[\\/:*?"<>|]+')
 
 
 def strip_accents(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    stripped = "".join(
+        ch
+        for ch in decomposed
+        if not unicodedata.combining(ch) or ch in _JAPANESE_VOICING_MARKS
+    )
+    return unicodedata.normalize("NFKC", stripped)
 
 
 def _clean_tokens(text: str) -> str:
-    ascii_text = strip_accents(text).casefold()
-    alnum = _NON_ALNUM_RE.sub(" ", ascii_text)
+    normalized = strip_accents(text).casefold()
+    alnum = _NON_ALNUM_RE.sub(" ", normalized)
     return _MULTISPACE_RE.sub(" ", alnum).strip()
 
 
@@ -130,3 +136,18 @@ def build_youtube_canonical_key(video_title: str, channel_title: str) -> str:
 def sanitize_filename(name: str) -> str:
     sanitized = _INVALID_FILENAME_RE.sub("_", name.strip())
     return sanitized.rstrip(". ") or "playlist"
+
+def is_topic_channel(channel_title: str) -> bool:
+    """Devuelve True si el canal es un Art Track oficial generado por YouTube ('- Topic')."""
+    return channel_title.strip().casefold().endswith(" - topic")
+
+
+def infer_is_audio(title: str, channel_title: str) -> bool:
+    """Clasifica por heurística si un elemento es audio oficial o videoclip."""
+    if is_topic_channel(channel_title):
+        return True
+
+    title_low = title.casefold()
+    return "official audio" in title_low or (
+        "audio" in title_low and "video" not in title_low
+    )

@@ -10,16 +10,19 @@ from src.domain import (
     AuthSession,
     CreatePlaylistRequest,
     PlaylistError,
+    PlaylistItem,
     PlaylistPrivacy,
     PlaylistSummary,
     QuotaExceededError,
     StepStatus,
 )
-from src.ports import PlaylistGateway, TrackSearchGateway
+from src.ports import AudioVerificationGateway, PlaylistGateway, TrackSearchGateway
 from src.track_cache import TrackCacheRepository
 from src.track_normalizer import (
     build_canonical_key,
     extract_artist_and_title_from_youtube,
+    infer_is_audio,
+    is_topic_channel,
     sanitize_filename,
 )
 
@@ -44,6 +47,7 @@ class CacheSyncSummary:
     playlists_scanned: int
     tracks_indexed: int
     total_cached: int
+    tracks_verified: int = 0
 
 
 def read_exportify_csv(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -81,31 +85,79 @@ def write_csv_report(
         writer.writerows(rows)
 
 
+def _resolve_item_audio_status(
+    item: PlaylistItem,
+    cache: TrackCacheRepository,
+    audio_verifier: AudioVerificationGateway | None,
+    verified_in_run: dict[str, tuple[bool, bool]],
+    verify_delay_seconds: float,
+) -> tuple[bool, bool, bool]:
+    """Devuelve (is_audio, audio_verified, queried_now)."""
+    if is_topic_channel(item.channel_title):
+        return True, True, False
+
+    existing = cache.get(item.canonical_key)
+    if (
+        existing is not None
+        and existing.video_id == item.video_id
+        and existing.audio_verified
+    ):
+        return existing.is_audio, True, False
+
+    if audio_verifier is None:
+        return infer_is_audio(item.title, item.channel_title), False, False
+
+    if item.video_id in verified_in_run:
+        cached_audio, cached_verified = verified_in_run[item.video_id]
+        return cached_audio, cached_verified, False
+
+    verified_result = audio_verifier.verify_is_audio(item.video_id)
+    if verify_delay_seconds > 0:
+        time.sleep(verify_delay_seconds)
+
+    result = (
+        (verified_result, True)
+        if verified_result is not None
+        else (infer_is_audio(item.title, item.channel_title), False)
+    )
+    verified_in_run[item.video_id] = result
+    return result[0], result[1], True
+
+
 def sync_cache_from_account(
     session: AuthSession,
     playlist_gateway: PlaylistGateway,
     cache: TrackCacheRepository,
     observer: Any,
+    audio_verifier: AudioVerificationGateway | None = None,
+    verify_delay_seconds: float = 0.25,
 ) -> CacheSyncSummary:
     playlists = playlist_gateway.list_playlists(session)
-    observer.record(
-        "CACHE", f"Analizando {len(playlists)} listas de la cuenta para poblar la caché..."
-    )
-
     cache.clear_playlists()
     tracks_indexed = 0
+    tracks_verified = 0
+    verified_in_run: dict[str, tuple[bool, bool]] = {}
+
     try:
-        for index, playlist in enumerate(playlists, start=1):
-            observer.record(
-                "CACHE",
-                f"[{index}/{len(playlists)}] Leyendo '{playlist.title}' ({playlist.item_count} temas)...",
-            )
+        for playlist in playlists:
             items = playlist_gateway.list_playlist_items(session, playlist.playlist_id)
             for item in items:
+                if not item.canonical_key:
+                    continue
+
                 artist, title = extract_artist_and_title_from_youtube(
                     item.title, item.channel_title
                 )
-                is_audio = item.channel_title.casefold().endswith(" - topic")
+                is_audio, audio_verified, queried_now = _resolve_item_audio_status(
+                    item=item,
+                    cache=cache,
+                    audio_verifier=audio_verifier,
+                    verified_in_run=verified_in_run,
+                    verify_delay_seconds=verify_delay_seconds,
+                )
+                if queried_now:
+                    tracks_verified += 1
+
                 cache.put(
                     canonical_key=item.canonical_key,
                     video_id=item.video_id,
@@ -115,8 +167,14 @@ def sync_cache_from_account(
                     source="account_sync",
                     playlist_name=playlist.title,
                     persist=False,
+                    audio_verified=audio_verified,
                 )
                 tracks_indexed += 1
+
+            observer.record(
+                "SYNC",
+                f"Indexada '{playlist.title}' ({len(items)} canciones).",
+            )
     finally:
         cache.save()
 
@@ -124,6 +182,7 @@ def sync_cache_from_account(
         playlists_scanned=len(playlists),
         tracks_indexed=tracks_indexed,
         total_cached=len(cache),
+        tracks_verified=tracks_verified,
     )
 
 
@@ -213,10 +272,11 @@ def import_csv_to_playlist(
                     video_id=item.video_id,
                     title=title,
                     artist=artist,
-                    is_audio=item.channel_title.casefold().endswith(" - topic"),
+                    is_audio=infer_is_audio(item.title, item.channel_title),
                     source="playlist_preload",
                     playlist_name=playlist.title,
                     persist=False,
+                    audio_verified=is_topic_channel(item.channel_title),
                 )
         cache.save()
         observer.record(
@@ -250,7 +310,9 @@ def import_csv_to_playlist(
 
             if not track_name or not artist_name:
                 reason = "Falta 'Track Name' o 'Artist Name(s)' en la fila del CSV."
-                observer.record("TRACK", f"{label} -> ERROR: {reason}", status=StepStatus.ERROR)
+                observer.record(
+                    "TRACK", f"{label} -> ERROR: {reason}", status=StepStatus.ERROR
+                )
                 _mark_failed(row, reason)
                 continue
 
@@ -273,7 +335,9 @@ def import_csv_to_playlist(
                     if found is None:
                         reason = "No se encontró ninguna coincidencia en YouTube."
                         observer.record(
-                            "TRACK", f"{label} -> ERROR: {reason}", status=StepStatus.ERROR
+                            "TRACK",
+                            f"{label} -> ERROR: {reason}",
+                            status=StepStatus.ERROR,
                         )
                         _mark_failed(row, reason)
                         continue
@@ -289,12 +353,17 @@ def import_csv_to_playlist(
                         source=found.source,
                         isrc=isrc,
                         persist=True,
+                        audio_verified=(
+                            found.source == "ytmusic"
+                            or is_topic_channel(found.channel_title)
+                        ),
                     )
 
                 # Fase 3: Comprobación exacta por videoId antes de gastar 50 uds de inserción
                 if video_id in existing_video_ids:
                     observer.record(
-                        "SKIP", f"{label} -> Vídeo {video_id} ya presente en la lista (omitida)."
+                        "SKIP",
+                        f"{label} -> Vídeo {video_id} ya presente en la lista (omitida).",
                     )
                     existing_keys.add(canonical_key)
                     cache.add_playlist(canonical_key, playlist.title, persist=False)
@@ -310,7 +379,8 @@ def import_csv_to_playlist(
                 cache.add_playlist(canonical_key, playlist.title, persist=True)
                 inserted_rows.append(row)
                 observer.record(
-                    "ADD", f"{label} -> Insertada (videoId: {video_id}, origen: {origin_tag})."
+                    "ADD",
+                    f"{label} -> Insertada (videoId: {video_id}, origen: {origin_tag}).",
                 )
 
                 if insert_delay_seconds > 0 and idx + 1 < total:

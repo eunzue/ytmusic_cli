@@ -8,8 +8,13 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from src.domain import AuthSession, PlaylistError, SearchEngine, TrackSearchResult
-from src.ports import TrackSearchGateway
-from src.track_normalizer import normalize_artist, normalize_title
+from src.ports import AudioVerificationGateway, TrackSearchGateway
+from src.track_normalizer import (
+    infer_is_audio,
+    is_topic_channel,
+    normalize_artist,
+    normalize_title,
+)
 from src.youtube_playlists import raise_for_youtube_http_error
 
 
@@ -22,27 +27,25 @@ def score_official_candidate(
     """Puntúa resultados de search.list priorizando pistas de audio sobre videoclips."""
     score = 0
     title_low = candidate_title.casefold()
-    channel_low = candidate_channel.casefold()
-
-    is_audio = False
+    is_audio = infer_is_audio(candidate_title, candidate_channel)
 
     # Preferencia fuerte por pistas oficiales de audio / canales Topic
-    if channel_low.endswith(" - topic"):
+    if is_topic_channel(candidate_channel):
         score += 100
-        is_audio = True
     if "official audio" in title_low:
         score += 60
-        is_audio = True
     elif "audio" in title_low and "video" not in title_low:
         score += 35
-        is_audio = True
 
     # Penalización a videoclips, directos y covers (solo fallback si no hay audio)
     if "official music video" in title_low or "music video" in title_low:
         score -= 40
     elif "official video" in title_low:
         score -= 35
-    if any(word in title_low for word in ("live", "en vivo", "directo", "cover", "karaoke", "reaction")):
+    if any(
+        word in title_low
+        for word in ("live", "en vivo", "directo", "cover", "karaoke", "reaction")
+    ):
         score -= 50
 
     # Afinidad de artista y título normalizados
@@ -158,12 +161,16 @@ class YTMusicTrackSearchGateway:
         query = f"{artist} {title}".strip()
 
         # 1. Prioridad absoluta: pistas de audio oficiales (songs)
-        audio_match = self._search_with_filter(query, "songs", is_audio=True, target_artist=artist)
+        audio_match = self._search_with_filter(
+            query, "songs", is_audio=True, target_artist=artist
+        )
         if audio_match is not None:
             return audio_match
 
         # 2. Fallback: videoclip si no existe pista de audio
-        return self._search_with_filter(query, "videos", is_audio=False, target_artist=artist)
+        return self._search_with_filter(
+            query, "videos", is_audio=False, target_artist=artist
+        )
 
     def _search_with_filter(
         self, query: str, search_filter: str, is_audio: bool, target_artist: str
@@ -202,13 +209,66 @@ class YTMusicTrackSearchGateway:
             if fallback is None:
                 fallback = candidate
 
-            if norm_target_artist and norm_target_artist in normalize_artist(artist_names):
+            if norm_target_artist and norm_target_artist in normalize_artist(
+                artist_names
+            ):
                 return candidate
 
         return fallback
+
+
+class YTMusicAudioVerifier:
+    """Verifica si un video_id es pista de audio oficial (ATV) usando ytmusicapi."""
+
+    _AUDIO_VIDEO_TYPE = "MUSIC_VIDEO_TYPE_ATV"
+    _BASE_ERRORS: tuple[type[BaseException], ...] = (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+    )
+
+    def __init__(self, client: Any | None = None) -> None:
+        self._recoverable_errors = self._BASE_ERRORS
+        if client is not None:
+            self._client = client
+            return
+        try:
+            from ytmusicapi import YTMusic
+            from ytmusicapi.exceptions import YTMusicError
+        except ImportError as exc:
+            raise PlaylistError(
+                "Para usar '--verify-audio' activa tu entorno virtual e instala "
+                "la librería: 'source .venv/bin/activate && pip install ytmusicapi'."
+            ) from exc
+        self._client = YTMusic()
+        self._recoverable_errors = (*self._BASE_ERRORS, YTMusicError)
+
+    def verify_is_audio(self, video_id: str) -> bool | None:
+        try:
+            song_data = self._client.get_song(video_id)
+        except self._recoverable_errors:
+            return None
+
+        if not isinstance(song_data, dict):
+            return None
+
+        video_details = song_data.get("videoDetails")
+        if not isinstance(video_details, dict):
+            return None
+
+        music_video_type = str(video_details.get("musicVideoType", "")).strip()
+        if not music_video_type:
+            return None
+
+        return music_video_type == self._AUDIO_VIDEO_TYPE
 
 
 def build_search_gateway(engine: SearchEngine) -> TrackSearchGateway:
     if engine == SearchEngine.YTMUSIC:
         return YTMusicTrackSearchGateway()
     return OfficialYouTubeTrackSearchGateway()
+
+
+def build_audio_verifier() -> AudioVerificationGateway:
+    return YTMusicAudioVerifier()
