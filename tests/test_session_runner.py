@@ -32,10 +32,12 @@ class TestSessionLifecycle(unittest.TestCase):
         observer = _MemoryObserver()
         creds = Credentials("id", "sec", "ref")
 
-        with self.assertRaises(RuntimeError):
-            with SessionLifecycle(gateway, creds, observer) as session:
-                self.assertTrue(session.active)
-                raise RuntimeError("Fallo simulado")
+        with (
+            self.assertRaises(RuntimeError),
+            SessionLifecycle(gateway, creds, observer) as session,
+        ):
+            self.assertTrue(session.active)
+            raise RuntimeError("Fallo simulado")
 
         self.assertTrue(gateway.logged_out)
         self.assertEqual([r.step for r in observer.records], ["LOGIN", "LOGOUT"])

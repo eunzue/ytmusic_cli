@@ -62,7 +62,7 @@ class PlaylistStats:
         return self.total_tracks - self.unique_tracks
 
 
-def _classify_item(
+def classify_playlist_item(
     item: PlaylistItem, cache: TrackCacheRepository
 ) -> tuple[bool, bool]:
     """Devuelve (is_audio, audio_verified) sin hacer llamadas externas."""
@@ -96,7 +96,7 @@ def analyze_playlist_items(
         artist, title = extract_artist_and_title_from_youtube(
             item.title, item.channel_title
         )
-        is_audio, is_verified = _classify_item(item, cache)
+        is_audio, is_verified = classify_playlist_item(item, cache)
 
         if is_audio:
             audio_count += 1

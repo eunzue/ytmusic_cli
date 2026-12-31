@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from collections.abc import Sequence
 
 
 class AuthError(Exception):
@@ -115,6 +115,7 @@ class PlaylistItem:
     title: str
     channel_title: str
     canonical_key: str
+    playlist_item_id: str = ""
 
 
 @dataclass(frozen=True)

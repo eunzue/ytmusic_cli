@@ -4,6 +4,24 @@ Todos los cambios relevantes de este proyecto se documentan en este archivo sigu
 
 [← Volver al README principal](../README.md)
 
+## [1.2.0] - 2026-12-31
+
+### Añadido
+- **Limpieza segura de duplicados (`remove-duplicates`):** nuevo subcomando y módulo puro (`src/playlist_deduplicator.py`) para detectar y eliminar canciones repetidas en una lista por `--name` o `--id`.
+  - Se ejecuta en **modo simulación por defecto** (`--dry-run`) mostrando el plan de conservación/borrado y el coste estimado de cuota, requiriendo `--apply` para ejecutar los borrados en YouTube.
+  - Prioriza conservar la mejor pista disponible (`- Topic` > audio verificado en caché > audio heurístico > videoclip) y soporta `--exact-only` para limitar la limpieza a repeticiones idénticas del mismo `videoId`.
+  - Detiene la ejecución al instante ante `QuotaExceededError` informando de los elementos pendientes y continúa registrando errores individuales de API sin abortar el resto.
+- **Borrado de elementos de playlist:** nuevo campo `playlist_item_id` en `PlaylistItem` (`src/domain.py`) y nueva operación `delete_playlist_item` en `PlaylistGateway` (`src/ports.py`) y `YouTubePlaylistGateway` (`src/youtube_playlists.py`) contra `playlistItems.delete` (50 unidades/elemento).
+- **Tests unitarios:** nueva suite `tests/test_playlist_deduplicator.py` (lógica pura, simulación, borrado, cuota, errores y `parse_args`) y nuevos casos para `delete_playlist_item` y parseo de `playlist_item_id` en `tests/test_youtube_playlists.py` (36 tests offline en total).
+- **Documentación:** actualizados `README.md`, `docs/USAGE.md` (guía de `remove-duplicates` y resolución de `HTTP 401 unauthorized_client`) y `docs/CHANGELOG.md`.
+
+### Cambiado
+- **Reutilización de clasificación (DRY):** promovido `_classify_item` a `classify_playlist_item` en `src/playlist_stats.py` para compartir la misma clasificación audio/vídeo con `src/playlist_deduplicator.py`.
+- **Refactorización en adaptador y CLI:** extraído `_delete_resource` en `YouTubePlaylistGateway` para unificar `delete_playlist` y `delete_playlist_item`, y consolidados `_add_playlist_target_arguments` y `_resolve_playlist_target` en `src/cli.py`.
+
+### Corregido
+- **Calidad de código y linter (`ruff`):** sustituido el `except Exception` genérico en `parse_youtube_http_error` (`src/youtube_playlists.py`) por excepciones concretas y resueltos todos los avisos de `ruff check src tests` (`I001`, `PYI034`, `SIM117` y concatenación implícita).
+
 ## [1.1.0] - 2026-12-13
 
 ### Añadido

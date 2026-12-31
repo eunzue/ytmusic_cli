@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import unittest
+from typing import Self
 from unittest.mock import patch
 from urllib import error
 
@@ -17,7 +18,7 @@ class _FakeHTTPResponse:
     def read(self) -> bytes:
         return self._raw
 
-    def __enter__(self) -> _FakeHTTPResponse:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args: object) -> bool:
@@ -52,6 +53,8 @@ class TestGoogleAuthGateway(unittest.TestCase):
             hdrs=None,
             fp=io.BytesIO(b'{"error": "invalid_grant"}'),
         )
-        with patch("urllib.request.urlopen", side_effect=http_err):
-            with self.assertRaises(AuthenticationFailedError):
-                gateway.login(creds)
+        with (
+            patch("urllib.request.urlopen", side_effect=http_err),
+            self.assertRaises(AuthenticationFailedError),
+        ):
+            gateway.login(creds)

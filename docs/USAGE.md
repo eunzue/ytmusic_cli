@@ -22,6 +22,7 @@ python -m src.cli -c credentials.json
 python -m src.cli --help
 python -m src.cli import-csv --help
 python -m src.cli playlist-stats --help
+python -m src.cli remove-duplicates --help
 ```
 
 ---
@@ -131,13 +132,13 @@ Clasif. verificada : 120/120 (100.0%)
 Duplicados         : 2 temas (2 repeticiones extra)
 
 Top 5 artistas:
-   1. Korn (12)
-   2. Slipknot (10)
+1. Korn (12)
+2. Slipknot (10)
    ...
 
 Canciones duplicadas:
-  - Korn - Blind (x2, videoIds: VID_1)
-  - Slipknot - Duality (x2, videoIds: VID_A, VID_B)
+- Korn - Blind (x2, videoIds: VID_1)
+- Slipknot - Duality (x2, videoIds: VID_A, VID_B)
 ```
 
 - **Un único `videoId` con `(x2)` o más:** el mismo vídeo está literalmente repetido varias veces dentro de la lista.
@@ -145,7 +146,62 @@ Canciones duplicadas:
 
 ---
 
-## 6. Importar canciones desde CSV (`import-csv`)
+## 6. Eliminar duplicados (`remove-duplicates`)
+
+Detecta canciones repetidas dentro de una lista y construye un plan de conservación y borrado. Por seguridad, **se ejecuta en modo simulación (`--dry-run`) por defecto**: muestra qué conservaría, qué eliminaría y la cuota estimada sin modificar la lista ni gastar cuota de escritura.
+
+```bash
+# Simular la limpieza por nombre de lista (clave canónica, sin borrar nada)
+python -m src.cli -c credentials.json remove-duplicates \
+  --name "Nu Metal 2000s"
+
+# Simular por ID exacto limitando solo a repeticiones del mismo videoId
+python -m src.cli -c credentials.json remove-duplicates \
+  --id PLxxxxxxxxxxxxxxxxxxxxxxxx \
+  --exact-only
+
+# Ejecutar el borrado real por clave canónica
+python -m src.cli -c credentials.json remove-duplicates \
+  --name "Nu Metal 2000s" \
+  --apply
+
+# Ejecutar el borrado real únicamente para videoId idénticos
+python -m src.cli -c credentials.json remove-duplicates \
+  --name "Nu Metal 2000s" \
+  --exact-only \
+  --apply
+
+# Usar una ruta personalizada para la caché local
+python -m src.cli -c credentials.json remove-duplicates \
+  --name "Nu Metal 2000s" \
+  --cache data/track_cache.json
+```
+
+### Opciones disponibles
+
+| Opción | Descripción |
+| :--- | :--- |
+| `--name "NOMBRE"` | Nombre exacto de la lista (falla si hay varias con el mismo nombre para evitar ambigüedad). |
+| `--id PLAYLIST_ID` | ID exacto de la lista (mutuamente excluyente con `--name`). |
+| `--exact-only` | Agrupa únicamente por `videoId` idéntico; ignora versiones alternativas o remasters con distinta ID. |
+| `--apply` | Ejecuta el borrado real en YouTube (`playlistItems.delete`). Sin este flag solo simula. |
+| `--cache RUTA` | Ruta al archivo JSON de caché local (por defecto: `track_cache.json`). |
+
+### Criterio de conservación y cuota
+
+En cada grupo duplicado se conserva **1 único elemento** siguiendo este orden de prioridad (en caso de empate, se mantiene la primera aparición en la lista):
+
+1. Pista de canal `- Topic`.
+2. Pista de audio oficial verificada en caché (`audio_verified: true`).
+3. Pista clasificada como audio por heurística.
+4. Videoclip u otros.
+
+- **Simulación (sin `--apply`):** solo lecturas (`1 unidad` por página de 50 elementos).
+- **Ejecución (`--apply`):** **50 unidades** por cada elemento borrado (`playlistItems.delete`). Si salta `QuotaExceededError`, el borrado se detiene al instante e informa cuántos elementos quedaron pendientes.
+
+---
+
+## 7. Importar canciones desde CSV (`import-csv`)
 
 Compatible con CSVs exportados desde [Exportify](https://exportify.net/) (UTF-8 con BOM, columnas mínimas `Track Name` y `Artist Name(s)`).
 
@@ -195,9 +251,10 @@ python -m src.cli -c credentials.json import-csv \
 
 ---
 
-## 7. Errores frecuentes y solución
+## 8. Errores frecuentes y solución
 
 - **`HTTP 400` al iniciar sesión:** El `refresh_token` ha caducado (pasa a los 7 días si tu app de Google Cloud está en modo *En pruebas*) o fue revocado. Sigue los pasos de [Renovar un `refresh_token` caducado](CREDENTIALS.md#6-renovar-un-refresh_token-caducado-http-400) para sustituirlo en `credentials.json` y, si quieres, pasar la app a *En producción*.
-- **`Cuota diaria de YouTube Data API excedida` (`HTTP 403 / quotaExceeded`):** Has alcanzado las 10.000 unidades del día. Espera al reinicio diario (09:00 CET / 08:00 CEST en España) y relanza `import-csv` pasando el archivo `.falladas.csv`.
+- **`HTTP 401` (`unauthorized_client`) al iniciar sesión:** El `refresh_token` no pertenece al `client_id` / `client_secret` configurado en `credentials.json` (habitual si en OAuth 2.0 Playground no se marcó la casilla *Use your own OAuth credentials* antes de autorizar). Regenera el `refresh_token` con tus credenciales propias marcadas.
+- **`Cuota diaria de YouTube Data API excedida` (`HTTP 403 / quotaExceeded`):** Has alcanzado las 10.000 unidades del día. Espera al reinicio diario (09:00 CET / 08:00 CEST en España) y relanza `import-csv` pasando el archivo `.falladas.csv` (o vuelve a ejecutar `remove-duplicates --apply` para terminar con los duplicados pendientes).
 - **Error al usar `--search-engine ytmusic` o `--verify-audio` (`ImportError`):** No está activado el entorno virtual o falta el paquete. Ejecuta `source .venv/bin/activate && pip install ytmusicapi`.
-- **Múltiples listas con el mismo nombre:** Si existen dos playlists con el mismo título exacto, `delete-playlist --name`, `import-csv --name` y `playlist-stats --name` se detendrán mostrando los IDs para evitar operar sobre la lista equivocada. Usa `list-playlists` para ver los IDs y pasa `--id` (o elimina la lista duplicada con `delete-playlist --id`).
+- **Múltiples listas con el mismo nombre:** Si existen dos playlists con el mismo título exacto, `delete-playlist --name`, `import-csv --name`, `playlist-stats --name` y `remove-duplicates --name` se detendrán mostrando los IDs para evitar operar sobre la lista equivocada. Usa `list-playlists` para ver los IDs y pasa `--id` (o elimina la lista duplicada con `delete-playlist --id`).

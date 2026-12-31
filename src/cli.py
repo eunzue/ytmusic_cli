@@ -18,6 +18,11 @@ from src.domain import (
     find_unique_playlist_by_name,
 )
 from src.google_auth import GoogleYouTubeAuthGateway
+from src.playlist_deduplicator import (
+    build_deduplication_plan,
+    execute_deduplication_plan,
+    format_deduplication_result,
+)
 from src.playlist_importer import import_csv_to_playlist, sync_cache_from_account
 from src.playlist_presenter import format_playlists_table, sort_playlists
 from src.playlist_stats import analyze_playlist_items, format_playlist_stats
@@ -52,6 +57,39 @@ def _add_privacy_argument(parser: argparse.ArgumentParser, help_text: str) -> No
         default=PlaylistPrivacy.PRIVATE,
         help=help_text,
     )
+
+
+def _add_playlist_target_arguments(
+    parser: argparse.ArgumentParser, action_verb: str
+) -> None:
+    target_group = parser.add_mutually_exclusive_group(required=True)
+    target_group.add_argument(
+        "--id",
+        dest="playlist_id",
+        help=f"ID exacto de la lista a {action_verb}.",
+    )
+    target_group.add_argument(
+        "--name",
+        help=f"Nombre de la lista a {action_verb} (usa comillas si tiene espacios).",
+    )
+
+
+def _resolve_playlist_target(
+    session: AuthSession,
+    playlist_gateway: PlaylistGateway,
+    args: argparse.Namespace,
+) -> tuple[str, str]:
+    """Resuelve (playlist_id, playlist_title) desde --id o --name."""
+    playlists = playlist_gateway.list_playlists(session)
+    if args.playlist_id:
+        match = next(
+            (p for p in playlists if p.playlist_id == args.playlist_id), None
+        )
+        title = match.title if match is not None else args.playlist_id
+        return args.playlist_id, title
+
+    match = find_unique_playlist_by_name(playlists, args.name)
+    return match.playlist_id, match.title
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -111,16 +149,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "delete-playlist",
         help="Borra una lista de reproducción por ID o por nombre.",
     )
-    target_group = delete_parser.add_mutually_exclusive_group(required=True)
-    target_group.add_argument(
-        "--id",
-        dest="playlist_id",
-        help="ID exacto de la lista a borrar.",
-    )
-    target_group.add_argument(
-        "--name",
-        help="Nombre de la lista a borrar (usa comillas si tiene espacios).",
-    )
+    _add_playlist_target_arguments(delete_parser, "borrar")
 
     # Subcomando: sync-cache
     sync_parser = subparsers.add_parser(
@@ -171,16 +200,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "playlist-stats",
         help="Muestra estadísticas de una lista (audio/vídeo, top artistas y duplicados).",
     )
-    stats_target_group = stats_parser.add_mutually_exclusive_group(required=True)
-    stats_target_group.add_argument(
-        "--id",
-        dest="playlist_id",
-        help="ID exacto de la lista a analizar.",
-    )
-    stats_target_group.add_argument(
-        "--name",
-        help="Nombre de la lista a analizar (usa comillas si tiene espacios).",
-    )
+    _add_playlist_target_arguments(stats_parser, "analizar")
     stats_parser.add_argument(
         "--top",
         type=int,
@@ -188,6 +208,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Número de artistas en el ranking Top N (por defecto: 10).",
     )
     _add_cache_argument(stats_parser)
+
+    # Subcomando: remove-duplicates
+    dedup_parser = subparsers.add_parser(
+        "remove-duplicates",
+        help="Detecta y elimina canciones duplicadas de una lista (simulación por defecto).",
+    )
+    _add_playlist_target_arguments(dedup_parser, "limpiar")
+    dedup_parser.add_argument(
+        "--exact-only",
+        action="store_true",
+        help="Elimina solo repeticiones exactas del mismo videoId (ignora versiones distintas).",
+    )
+    dedup_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Ejecuta el borrado real en YouTube (sin este flag solo simula).",
+    )
+    _add_cache_argument(dedup_parser)
 
     return parser.parse_args(argv)
 
@@ -308,18 +346,9 @@ def _cmd_playlist_stats(
     args: argparse.Namespace,
     observer: ConsoleExecutionObserver,
 ) -> None:
-    playlists = playlist_gateway.list_playlists(session)
-    if args.playlist_id:
-        match = next(
-            (p for p in playlists if p.playlist_id == args.playlist_id), None
-        )
-        target_id = args.playlist_id
-        target_title = match.title if match is not None else args.playlist_id
-    else:
-        match = find_unique_playlist_by_name(playlists, args.name)
-        target_id = match.playlist_id
-        target_title = match.title
-
+    target_id, target_title = _resolve_playlist_target(
+        session, playlist_gateway, args
+    )
     items = playlist_gateway.list_playlist_items(session, target_id)
     cache = TrackCacheRepository(args.cache)
     stats = analyze_playlist_items(
@@ -337,6 +366,50 @@ def _cmd_playlist_stats(
     print()
 
 
+def _cmd_remove_duplicates(
+    session: AuthSession,
+    playlist_gateway: PlaylistGateway,
+    args: argparse.Namespace,
+    observer: ConsoleExecutionObserver,
+) -> None:
+    target_id, target_title = _resolve_playlist_target(
+        session, playlist_gateway, args
+    )
+    items = playlist_gateway.list_playlist_items(session, target_id)
+    cache = TrackCacheRepository(args.cache)
+    plan = build_deduplication_plan(
+        playlist_title=target_title,
+        items=items,
+        cache=cache,
+        exact_only=args.exact_only,
+    )
+    result = execute_deduplication_plan(
+        session=session,
+        playlist_gateway=playlist_gateway,
+        plan=plan,
+        apply=args.apply,
+    )
+
+    if not result.applied:
+        observer.record(
+            "DEDUP",
+            f"Simulación para '{plan.playlist_title}': "
+            f"{len(plan.items_to_remove)} elementos marcados para eliminar.",
+        )
+    else:
+        status = StepStatus.ERROR if result.quota_exceeded else StepStatus.OK
+        observer.record(
+            "DEDUP",
+            f"Limpieza en '{plan.playlist_title}': "
+            f"{result.deleted_count} eliminados, {len(result.failed)} errores.",
+            status=status,
+        )
+
+    print()
+    print(format_deduplication_result(result))
+    print()
+
+
 COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "list-playlists": _cmd_list_playlists,
     "create-playlist": _cmd_create_playlist,
@@ -344,6 +417,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "sync-cache": _cmd_sync_cache,
     "import-csv": _cmd_import_csv,
     "playlist-stats": _cmd_playlist_stats,
+    "remove-duplicates": _cmd_remove_duplicates,
 }
 
 

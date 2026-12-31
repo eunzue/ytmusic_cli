@@ -25,12 +25,20 @@ def parse_youtube_http_error(exc: HTTPError) -> tuple[str, str]:
     try:
         raw = exc.read().decode("utf-8", errors="replace")
         payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return "", f"HTTP {exc.code}"
         err = payload.get("error", {})
+        if not isinstance(err, dict):
+            return "", f"HTTP {exc.code}"
         message = str(err.get("message", f"HTTP {exc.code}"))
         errors = err.get("errors", [])
-        reason = str(errors[0].get("reason", "")) if errors else ""
+        reason = (
+            str(errors[0].get("reason", ""))
+            if isinstance(errors, list) and errors and isinstance(errors[0], dict)
+            else ""
+        )
         return reason, message
-    except Exception:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError, AttributeError):
         return "", f"HTTP {exc.code}"
 
 
@@ -123,14 +131,46 @@ class YouTubePlaylistGateway:
         return self._parse_playlist(payload)
 
     def delete_playlist(self, session: AuthSession, playlist_id: str) -> None:
+        clean_id = playlist_id.strip()
+        self._delete_resource(
+            session=session,
+            base_url=self.PLAYLISTS_URL,
+            resource_id=playlist_id,
+            empty_id_error="El ID de la lista no puede estar vacío.",
+            error_context=f"No se pudo borrar la lista '{clean_id}'",
+            network_error_context=f"Error de red al borrar la lista '{clean_id}'",
+        )
+
+    def delete_playlist_item(
+        self, session: AuthSession, playlist_item_id: str
+    ) -> None:
+        clean_id = playlist_item_id.strip()
+        self._delete_resource(
+            session=session,
+            base_url=self.PLAYLIST_ITEMS_URL,
+            resource_id=playlist_item_id,
+            empty_id_error="El ID del elemento de la lista no puede estar vacío.",
+            error_context=f"No se pudo eliminar el elemento '{clean_id}'",
+            network_error_context=f"Error de red al eliminar el elemento '{clean_id}'",
+        )
+
+    def _delete_resource(
+        self,
+        session: AuthSession,
+        base_url: str,
+        resource_id: str,
+        empty_id_error: str,
+        error_context: str,
+        network_error_context: str,
+    ) -> None:
         if not session.active:
             raise PlaylistError("La sesión no está activa.")
 
-        clean_id = playlist_id.strip()
+        clean_id = resource_id.strip()
         if not clean_id:
-            raise PlaylistError("El ID de la lista no puede estar vacío.")
+            raise PlaylistError(empty_id_error)
 
-        url = f"{self.PLAYLISTS_URL}?{urlencode({'id': clean_id})}"
+        url = f"{base_url}?{urlencode({'id': clean_id})}"
         request = Request(
             url,
             headers={
@@ -144,13 +184,9 @@ class YouTubePlaylistGateway:
             with urlopen(request, timeout=self._timeout):
                 return
         except HTTPError as exc:
-            raise_for_youtube_http_error(
-                exc, f"No se pudo borrar la lista '{clean_id}'"
-            )
+            raise_for_youtube_http_error(exc, error_context)
         except (URLError, TimeoutError) as exc:
-            raise PlaylistError(
-                f"Error de red al borrar la lista '{clean_id}': {exc}"
-            ) from exc
+            raise PlaylistError(f"{network_error_context}: {exc}") from exc
 
     def list_playlist_items(
         self, session: AuthSession, playlist_id: str
@@ -323,4 +359,5 @@ class YouTubePlaylistGateway:
             title=title,
             channel_title=channel_title,
             canonical_key=canonical_key,
+            playlist_item_id=str(item.get("id", "")).strip(),
         )

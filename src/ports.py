@@ -47,6 +47,11 @@ class PlaylistGateway(Protocol):
     ) -> None:
         ...
 
+    def delete_playlist_item(
+        self, session: AuthSession, playlist_item_id: str
+    ) -> None:
+        ...
+
 
 class TrackSearchGateway(Protocol):
     def search_track(

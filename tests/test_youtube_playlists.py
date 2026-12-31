@@ -1,10 +1,23 @@
 from __future__ import annotations
 
+import io
 import json
 import unittest
+from email.message import Message
+from typing import Self
 from unittest.mock import patch
+from urllib.error import HTTPError
 
-from src.domain import AuthSession, PlaylistSortField, PlaylistSummary, CreatePlaylistRequest, PlaylistError, PlaylistPrivacy, find_unique_playlist_by_name
+from src.domain import (
+    AuthSession,
+    CreatePlaylistRequest,
+    PlaylistError,
+    PlaylistPrivacy,
+    PlaylistSortField,
+    PlaylistSummary,
+    QuotaExceededError,
+    find_unique_playlist_by_name,
+)
 from src.playlist_presenter import format_playlists_table, sort_playlists
 from src.youtube_playlists import YouTubePlaylistGateway
 
@@ -16,7 +29,7 @@ class _FakeHTTPResponse:
     def read(self) -> bytes:
         return self._raw
 
-    def __enter__(self) -> _FakeHTTPResponse:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *args: object) -> bool:
@@ -141,3 +154,97 @@ class TestYouTubePlaylists(unittest.TestCase):
 
         with self.assertRaises(PlaylistError):
             find_unique_playlist_by_name(items, "Duplicada")
+
+    def test_delete_playlist_item_sends_delete_request(self) -> None:
+        gateway = YouTubePlaylistGateway()
+        session = AuthSession("Tester", "UC123", "token-abc")
+        captured_requests = []
+
+        def fake_urlopen(request, timeout=10.0):
+            captured_requests.append(request)
+            return io.BytesIO(b"")
+
+        with patch("src.youtube_playlists.urlopen", side_effect=fake_urlopen):
+            gateway.delete_playlist_item(session, "pli_123")
+
+        self.assertEqual(len(captured_requests), 1)
+        req = captured_requests[0]
+        self.assertEqual(req.get_method(), "DELETE")
+        self.assertEqual(
+            req.full_url,
+            "https://www.googleapis.com/youtube/v3/playlistItems?id=pli_123",
+        )
+        self.assertEqual(req.get_header("Authorization"), "Bearer token-abc")
+
+    def test_delete_playlist_item_rejects_empty_id_and_inactive_session(self) -> None:
+        gateway = YouTubePlaylistGateway()
+        active_session = AuthSession("Tester", "UC123", "token-abc")
+        inactive_session = AuthSession("Tester", "UC123", "", active=False)
+
+        with (
+            patch("src.youtube_playlists.urlopen") as mock_urlopen,
+            self.assertRaises(PlaylistError),
+        ):
+            gateway.delete_playlist_item(active_session, "   ")
+
+        with (
+            patch("src.youtube_playlists.urlopen") as mock_urlopen_inactive,
+            self.assertRaises(PlaylistError),
+        ):
+            gateway.delete_playlist_item(inactive_session, "pli_123")
+
+        mock_urlopen.assert_not_called()
+        mock_urlopen_inactive.assert_not_called()
+
+    def test_delete_playlist_item_raises_quota_exceeded_on_403(self) -> None:
+        gateway = YouTubePlaylistGateway()
+        session = AuthSession("Tester", "UC123", "token-abc")
+        error_payload = json.dumps(
+            {
+                "error": {
+                    "message": "The request cannot be completed because you have exceeded your quota.",
+                    "errors": [{"reason": "quotaExceeded"}],
+                }
+            }
+        ).encode("utf-8")
+        http_err = HTTPError(
+            url="https://www.googleapis.com/youtube/v3/playlistItems?id=pli_123",
+            code=403,
+            msg="Forbidden",
+            hdrs=Message(),
+            fp=io.BytesIO(error_payload),
+        )
+
+        with (
+            patch("src.youtube_playlists.urlopen", side_effect=http_err),
+            self.assertRaises(QuotaExceededError),
+        ):
+            gateway.delete_playlist_item(session, "pli_123")
+
+    def test_list_playlist_items_parses_playlist_item_id(self) -> None:
+        gateway = YouTubePlaylistGateway()
+        session = AuthSession("Tester", "UC123", "token-abc")
+        payload = json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "pli_99",
+                        "snippet": {
+                            "title": "Song",
+                            "videoOwnerChannelTitle": "Band - Topic",
+                            "resourceId": {"videoId": "vid_99"},
+                        },
+                        "contentDetails": {"videoId": "vid_99"},
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        with patch(
+            "src.youtube_playlists.urlopen", return_value=io.BytesIO(payload)
+        ):
+            items = gateway.list_playlist_items(session, "PL_1")
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].video_id, "vid_99")
+        self.assertEqual(items[0].playlist_item_id, "pli_99")

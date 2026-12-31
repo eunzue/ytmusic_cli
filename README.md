@@ -22,6 +22,7 @@ Está diseñada con arquitectura desacoplada (Puertos y Adaptadores), prioridad 
   - Detecta `quotaExceeded` / `dailyLimitExceeded`, detiene el proceso y vuelca las canciones pendientes a `.falladas.csv` para reanudar al día siguiente.
 - **Caché local persistente (`track_cache.json`):** guarda la relación entre cada canción normalizada (`artista|titulo`), su `ISRC`, su `video_id`, si es pista de audio verificada (`audio_verified`) y las listas a las que pertenece. Incluye `sync-cache` para indexar toda la cuenta y `--verify-audio` para comprobar pistas dudosas con `ytmusicapi` sin gastar cuota de la API oficial.
 - **Estadísticas de listas (`playlist-stats`):** analiza cualquier lista por nombre o ID mostrando total de canciones y únicas, proporción de audio oficial frente a videoclips, porcentaje de clasificación verificada, ranking **Top N** de artistas y detección de duplicados (exactos y versiones alternativas).
+- **Limpieza segura de duplicados (`remove-duplicates`):** detecta y elimina canciones repetidas por clave canónica o solo por `videoId` exacto (`--exact-only`), conservando siempre la mejor pista disponible (`- Topic` > audio verificado > audio heurístico > videoclip). Se ejecuta en **modo simulación por defecto** (`--dry-run`), requiere `--apply` para borrar en YouTube y se detiene de forma segura si se agota la cuota diaria.
 - **Prioridad de audio sobre videoclip:** tanto el buscador oficial como `ytmusicapi` priorizan pistas oficiales de audio (`- Topic` / `songs` / `MUSIC_VIDEO_TYPE_ATV`) frente a videoclips o directos.
 - **Normalización canónica única con soporte Unicode:** colapsa ediciones alternativas (*Remastered*, *Live*, *Directo*, *Official Audio*, *Soundtrack*, *Acoustic*) y elimina diacríticos latinos, preservando caracteres de alfabetos no latinos (japonés, coreano, cirílico, etc.) para evitar falsos duplicados.
 
@@ -35,13 +36,14 @@ El proyecto separa el dominio y los contratos (`Protocol`) de las implementacion
 ytmusic_cli/
 ├── src/
 │   ├── domain.py               # Entidades, enums, excepciones y reglas de negocio
-│   ├── ports.py                # Protocolos (AuthGateway, PlaylistGateway, TrackSearchGateway, AudioVerifier)
+│   ├── ports.py                # Protocolos (AuthGateway, PlaylistGateway, TrackSearchGateway, AudioVerificationGateway)
 │   ├── config_loader.py        # Carga y validación de credentials.json
 │   ├── google_auth.py          # Flujo OAuth 2.0 (refresh -> access_token)
 │   ├── session_runner.py       # Ciclo de vida de sesión y trazas por consola
 │   ├── youtube_playlists.py    # Adaptador YouTube Data API v3 (playlists y playlistItems)
 │   ├── playlist_presenter.py   # Ordenación y renderizado de tablas ASCII
 │   ├── playlist_stats.py       # Análisis de estadísticas (audio/vídeo, top artistas y duplicados)
+│   ├── playlist_deduplicator.py # Planificación y ejecución segura de limpieza de duplicados
 │   ├── track_normalizer.py     # Normalización canónica Unicode, heurísticas de audio y sanitización
 │   ├── track_cache.py          # Repositorio JSON local (track_cache.json)
 │   ├── track_search.py         # Motores de búsqueda (official/ytmusicapi) y verificador ATV
@@ -66,7 +68,7 @@ YouTube Data API v3 asigna **10.000 unidades/día** (reinicio a medianoche hora 
 | Operación | Endpoint | Coste |
 | :--- | :--- | :---: |
 | Listar playlists / leer 50 temas | `playlists.list` / `playlistItems.list` | 1 unidad |
-| Crear / borrar playlist / insertar tema | `playlists.*` / `playlistItems.insert` | 50 unidades |
+| Crear / borrar playlist / insertar o eliminar tema | `playlists.*` / `playlistItems.insert` / `playlistItems.delete` | 50 unidades |
 | Buscar canción (API oficial) | `search.list` | 100 unidades |
 | Verificar audio oficial (`--verify-audio`) | `ytmusicapi` (`get_song`) | 0 unidades |
 
@@ -138,7 +140,11 @@ ruff check src tests
    ```bash
    python -m src.cli -c credentials.json playlist-stats --name "Mi lista" --top 10
    ```
-5. Importa un CSV de Exportify:
+5. Simula la limpieza de duplicados en una lista (añade `--apply` para borrar de verdad):
+   ```bash
+   python -m src.cli -c credentials.json remove-duplicates --name "Mi lista"
+   ```
+6. Importa un CSV de Exportify:
    ```bash
    python -m src.cli -c credentials.json import-csv \
      --name "Mi lista" \
