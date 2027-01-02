@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +26,14 @@ class TrackCacheRepository:
         self._by_isrc: dict[str, str] = {}
         self._load()
 
+    @property
+    def path(self) -> Path:
+        return self._path
+
+    @property
+    def exists(self) -> bool:
+        return self._path.exists()
+
     def _load(self) -> None:
         if not self._path.exists():
             return
@@ -39,6 +48,26 @@ class TrackCacheRepository:
             self._by_key = by_key
         if isinstance(by_isrc, dict):
             self._by_isrc = {str(k): str(v) for k, v in by_isrc.items()}
+
+    @staticmethod
+    def _remove_playlist_from_entry(
+        entry: dict[str, object], target_fold: str
+    ) -> bool:
+        raw_playlists = entry.get("playlists", [])
+        if not isinstance(raw_playlists, list):
+            return False
+
+        playlists = [str(p) for p in raw_playlists if p]
+        filtered = [p for p in playlists if p.strip().casefold() != target_fold]
+        if len(filtered) == len(playlists):
+            return False
+
+        entry["playlists"] = filtered
+        return True
+
+    @staticmethod
+    def _audio_quality_rank(is_audio: bool, audio_verified: bool) -> tuple[bool, bool]:
+        return (is_audio and audio_verified, is_audio)
 
     def get(self, canonical_key: str, isrc: str = "") -> CachedTrack | None:
         resolved_key = canonical_key
@@ -145,6 +174,126 @@ class TrackCacheRepository:
             entry["playlists"] = playlists
             if persist:
                 self.save()
+
+    def remove_playlist_from_track(
+        self,
+        canonical_key: str,
+        playlist_name: str,
+        video_id: str = "",
+        persist: bool = True,
+    ) -> int:
+        """Quita playlist_name de la entrada sin borrar nunca el registro de caché.
+
+        Busca primero por canonical_key; si no modifica nada y se indica video_id,
+        hace fallback recorriendo todas las entradas de by_key con ese video_id.
+        """
+        target_fold = playlist_name.strip().casefold()
+        if not target_fold:
+            return 0
+
+        updated = 0
+        if canonical_key:
+            entry = self._by_key.get(canonical_key)
+            if isinstance(entry, dict) and self._remove_playlist_from_entry(
+                entry, target_fold
+            ):
+                updated += 1
+
+        if updated == 0 and video_id:
+            for entry in self._by_key.values():
+                if (
+                    isinstance(entry, dict)
+                    and str(entry.get("video_id", "")) == video_id
+                    and self._remove_playlist_from_entry(entry, target_fold)
+                ):
+                    updated += 1
+
+        if updated > 0 and persist:
+            self.save()
+        return updated
+
+    def remove_playlist_from_all_tracks(
+        self, playlist_name: str, persist: bool = True
+    ) -> int:
+        """Quita playlist_name de todas las entradas de la caché sin borrar registros."""
+        target_fold = playlist_name.strip().casefold()
+        if not target_fold:
+            return 0
+
+        updated = 0
+        for entry in self._by_key.values():
+            if isinstance(entry, dict) and self._remove_playlist_from_entry(
+                entry, target_fold
+            ):
+                updated += 1
+
+        if updated > 0 and persist:
+            self.save()
+        return updated
+
+    def sync_kept_track(
+        self,
+        canonical_key: str,
+        kept_video_id: str,
+        kept_is_audio: bool,
+        kept_audio_verified: bool,
+        removed_video_ids: Collection[str] = (),
+        persist: bool = True,
+    ) -> int:
+        """Actualiza entradas existentes hacia la pista conservada sin degradar la caché.
+
+        Solo modifica entradas ya presentes en by_key (nunca crea registros nuevos)
+        cuando la caché apuntaba a un video_id eliminado o la pista conservada
+        mejora la calidad de audio almacenada.
+        """
+        if not kept_video_id:
+            return 0
+
+        removed_set = {vid for vid in removed_video_ids if vid}
+        candidate_keys: list[str] = []
+        if canonical_key and canonical_key in self._by_key:
+            candidate_keys.append(canonical_key)
+
+        for key, entry in self._by_key.items():
+            if key in candidate_keys or not isinstance(entry, dict):
+                continue
+            if str(entry.get("video_id", "")) in removed_set:
+                candidate_keys.append(key)
+
+        kept_rank = self._audio_quality_rank(kept_is_audio, kept_audio_verified)
+        updated = 0
+
+        for key in candidate_keys:
+            entry = self._by_key[key]
+            cur_vid = str(entry.get("video_id", ""))
+            cur_audio = bool(entry.get("is_audio", True))
+            cur_verified = bool(
+                entry.get("audio_verified", entry.get("source") == "ytmusic")
+            )
+            cur_rank = self._audio_quality_rank(cur_audio, cur_verified)
+
+            points_to_removed = cur_vid in removed_set and cur_vid != kept_video_id
+            should_update = kept_rank > cur_rank or (
+                points_to_removed and kept_rank >= cur_rank
+            )
+            if not should_update:
+                continue
+
+            if (
+                cur_vid == kept_video_id
+                and cur_audio == kept_is_audio
+                and cur_verified == kept_audio_verified
+            ):
+                continue
+
+            entry["video_id"] = kept_video_id
+            entry["is_audio"] = kept_is_audio
+            entry["audio_verified"] = kept_audio_verified
+            updated += 1
+
+        if updated > 0 and persist:
+            self.save()
+        return updated
 
     def clear_playlists(self) -> None:
         """Limpia la pertenencia a listas antes de una resincronización completa."""

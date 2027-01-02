@@ -10,6 +10,7 @@ from src.domain import (
     PlaylistItem,
     QuotaExceededError,
 )
+from src.playlist_mutations import delete_playlist_item_with_cache
 from src.playlist_stats import classify_playlist_item
 from src.ports import PlaylistGateway
 from src.track_cache import TrackCacheRepository
@@ -55,6 +56,7 @@ class DeduplicationResult:
     failed: tuple[DeletionFailure, ...]
     quota_exceeded: bool
     skipped_after_quota: int
+    cache_updated_count: int = 0
 
 
 def _keep_priority(
@@ -108,6 +110,7 @@ def execute_deduplication_plan(
     playlist_gateway: PlaylistGateway,
     plan: DeduplicationPlan,
     apply: bool = False,
+    cache: TrackCacheRepository | None = None,
 ) -> DeduplicationResult:
     """Ejecuta el plan contra la API solo si apply=True; en caso contrario simula."""
     to_remove = plan.items_to_remove
@@ -119,32 +122,58 @@ def execute_deduplication_plan(
             failed=(),
             quota_exceeded=False,
             skipped_after_quota=0,
+            cache_updated_count=0,
         )
 
     deleted_count = 0
     failed: list[DeletionFailure] = []
     quota_exceeded = False
     skipped_after_quota = 0
+    cache_updated_count = 0
+    processed = 0
+    total_to_remove = len(to_remove)
 
-    for idx, item in enumerate(to_remove):
-        if not item.playlist_item_id:
-            failed.append(
-                DeletionFailure(
-                    item=item,
-                    reason="Falta playlist_item_id; no se puede borrar el elemento.",
-                )
-            )
-            continue
+    try:
+        for group in plan.groups:
+            removed_video_ids: set[str] = set()
+            try:
+                for item in group.remove:
+                    try:
+                        delete_playlist_item_with_cache(
+                            session=session,
+                            playlist_gateway=playlist_gateway,
+                            item=item,
+                            playlist_title=plan.playlist_title,
+                            cache=cache,
+                            remove_from_playlist_cache=False,
+                            auto_save=False,
+                        )
+                        deleted_count += 1
+                        removed_video_ids.add(item.video_id)
+                    except QuotaExceededError:
+                        quota_exceeded = True
+                        skipped_after_quota = total_to_remove - processed
+                        break
+                    except PlaylistError as exc:
+                        failed.append(DeletionFailure(item=item, reason=str(exc)))
+                    processed += 1
+            finally:
+                if cache is not None and removed_video_ids:
+                    is_audio, is_verified = classify_playlist_item(group.keep, cache)
+                    cache_updated_count += cache.sync_kept_track(
+                        canonical_key=group.keep.canonical_key,
+                        kept_video_id=group.keep.video_id,
+                        kept_is_audio=is_audio,
+                        kept_audio_verified=is_verified,
+                        removed_video_ids=removed_video_ids,
+                        persist=False,
+                    )
 
-        try:
-            playlist_gateway.delete_playlist_item(session, item.playlist_item_id)
-            deleted_count += 1
-        except QuotaExceededError:
-            quota_exceeded = True
-            skipped_after_quota = len(to_remove) - idx
-            break
-        except PlaylistError as exc:
-            failed.append(DeletionFailure(item=item, reason=str(exc)))
+            if quota_exceeded:
+                break
+    finally:
+        if cache is not None and cache_updated_count > 0:
+            cache.save()
 
     return DeduplicationResult(
         plan=plan,
@@ -153,6 +182,7 @@ def execute_deduplication_plan(
         failed=tuple(failed),
         quota_exceeded=quota_exceeded,
         skipped_after_quota=skipped_after_quota,
+        cache_updated_count=cache_updated_count,
     )
 
 

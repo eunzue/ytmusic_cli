@@ -4,6 +4,30 @@ Todos los cambios relevantes de este proyecto se documentan en este archivo sigu
 
 [← Volver al README principal](../README.md)
 
+## [1.3.0] - 2027-01-02
+
+### Añadido
+- **Actualización de videoclips a audio oficial (`upgrade-to-audio`):** nuevo subcomando y módulo (`src/playlist_upgrader.py`) para sustituir videoclips por pistas oficiales de audio (`songs` en `ytmusicapi` o canal `- Topic` en API oficial) conservando la posición original en la lista.
+  - Se ejecuta en **modo simulación por defecto** (`--dry-run`) con `--search-engine ytmusic` por defecto (0 unidades en búsqueda), mostrando el presupuesto estimado frente al límite diario de 10.000 unidades y admitiendo `--limit N` (sobre sustituciones aplicables) y `--apply`.
+  - Aplica validación estricta de coincidencia por clave canónica (`artista|titulo`), protegiendo frente a *covers* o canciones homónimas de distinto artista, y omite automáticamente versiones especiales (*live*, *directo*, *en vivo*, *acoustic*, *acústico*, *unplugged*, *cover*, *remix*, *karaoke*, *instrumental*, *session*) y temas que ya tengan pista de audio en la lista.
+  - Reutiliza entradas de audio oficial verificado (`audio_verified: true`) ya presentes en `track_cache.json` antes de lanzar búsquedas externas.
+  - Ejecuta en orden estricto **insertar → borrar** con ajuste automático de desplazamiento (`position_offset`) ante fallos parciales, guardado seguro de caché en `finally:` ante `QuotaExceededError` o `Ctrl+C`, y trazas de progreso en consola.
+- **Capa reutilizable de borrado sincronizado (`src/playlist_mutations.py`):** nuevas funciones `delete_playlist_item_with_cache` y `delete_playlist_with_cache` que borran primero en YouTube y, solo si la API responde correctamente, sincronizan `track_cache.json` de forma no destructiva (con soporte para `remove_from_playlist_cache` y guardado por lotes mediante `auto_save`).
+- **Sincronización no destructiva en `TrackCacheRepository` (`src/track_cache.py`):** nuevos métodos `remove_playlist_from_track` (con *fallback* por `video_id` y comparación insensible a mayúsculas/espacios), `remove_playlist_from_all_tracks` y `sync_kept_track` (con regla de no degradación), además de las propiedades `path` y `exists`.
+- **Soporte de posición en elementos de playlist:** nuevo campo `position` en `PlaylistItem` (`src/domain.py`), parámetro opcional `position` en `PlaylistGateway.add_track_to_playlist` (`src/ports.py`) y lectura/inserción por posición en `YouTubePlaylistGateway` (`src/youtube_playlists.py`).
+- **Normalización y búsqueda estricta de audio:** nuevas funciones `detect_special_version`, `clean_search_artist`, `clean_search_title` y `extract_search_query_parts` en `src/track_normalizer.py`, y soporte de modo `audio_only` (sin *fallback* a videoclips) en `OfficialYouTubeTrackSearchGateway`, `YTMusicTrackSearchGateway` y `build_search_gateway` (`src/track_search.py`).
+- **Tests unitarios:** nuevas suites offline `tests/test_playlist_mutations.py` y `tests/test_playlist_upgrader.py`, alcanzando **63 tests offline en total** (sin conexión a APIs externas).
+- **Documentación:** actualizados `README.md`, `docs/USAGE.md` y `docs/CHANGELOG.md` con `playlist_mutations.py`, la sincronización de caché en `delete-playlist` / `remove-duplicates` y la guía completa de `upgrade-to-audio`.
+
+### Cambiado
+- **Sincronización automática de caché en `delete-playlist` y `remove-duplicates`:**
+  - `delete-playlist` incorpora `--cache`, resuelve el título real también cuando se invoca con `--id` y desasocia la playlist de `track_cache.json` sin borrar registros ni códigos `ISRC` (ni crear el archivo si no existía), informando siempre por consola.
+  - `remove-duplicates --apply` utiliza `delete_playlist_item_with_cache` en modo lote y sincroniza las entradas existentes en `track_cache.json` hacia la pista conservada sin degradar pistas mejores ni crear registros nuevos, guardando una sola vez en `finally:`.
+- **Refactorización (DRY / Boy Scout):** extraídos `_get_json` en `YouTubePlaylistGateway`, `_strip_artist_channel_noise` y `_strip_title_edition_noise` en `src/track_normalizer.py`, `_create_ytmusic_client` en `src/track_search.py` y `_record_cache_update_status` en `src/cli.py`. Añadidas las palabras clave `"oficial"` y `"videoclip"` a `_EDITION_KEYWORDS`.
+
+### Corregido
+- **Manejo de excepciones en `YTMusicTrackSearchGateway` (`src/track_search.py`):** sustituido el `except Exception` genérico por excepciones concretas recuperables (incluyendo `YTMusicError` bajo demanda), manteniendo `ruff check src tests` limpio sin errores ni avisos.
+
 ## [1.2.0] - 2026-12-31
 
 ### Añadido

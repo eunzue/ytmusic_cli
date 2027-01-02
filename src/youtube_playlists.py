@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, NoReturn
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -42,7 +42,7 @@ def parse_youtube_http_error(exc: HTTPError) -> tuple[str, str]:
         return "", f"HTTP {exc.code}"
 
 
-def raise_for_youtube_http_error(exc: HTTPError, context: str) -> None:
+def raise_for_youtube_http_error(exc: HTTPError, context: str) -> NoReturn:
     reason, message = parse_youtube_http_error(exc)
     if exc.code == 403 and reason in _QUOTA_REASONS:
         raise QuotaExceededError(
@@ -213,23 +213,29 @@ class YouTubePlaylistGateway:
         return items
 
     def add_track_to_playlist(
-        self, session: AuthSession, playlist_id: str, video_id: str
+        self,
+        session: AuthSession,
+        playlist_id: str,
+        video_id: str,
+        position: int | None = None,
     ) -> None:
         if not session.active:
             raise PlaylistError("La sesión no está activa.")
+        if position is not None and position < 0:
+            raise PlaylistError("La posición de inserción no puede ser negativa.")
+
+        snippet: dict[str, Any] = {
+            "playlistId": playlist_id,
+            "resourceId": {
+                "kind": "youtube#video",
+                "videoId": video_id,
+            },
+        }
+        if position is not None:
+            snippet["position"] = position
 
         url = f"{self.PLAYLIST_ITEMS_URL}?{urlencode({'part': 'snippet'})}"
-        body = json.dumps(
-            {
-                "snippet": {
-                    "playlistId": playlist_id,
-                    "resourceId": {
-                        "kind": "youtube#video",
-                        "videoId": video_id,
-                    },
-                }
-            }
-        ).encode("utf-8")
+        body = json.dumps({"snippet": snippet}).encode("utf-8")
 
         for attempt in range(2):
             request = Request(
@@ -257,6 +263,29 @@ class YouTubePlaylistGateway:
                     f"Error de red al insertar el vídeo '{video_id}': {exc}"
                 ) from exc
 
+    def _get_json(
+        self,
+        url: str,
+        access_token: str,
+        error_context: str,
+        network_error_context: str,
+    ) -> dict[str, Any]:
+        request = Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        try:
+            with urlopen(request, timeout=self._timeout) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            raise_for_youtube_http_error(exc, error_context)
+        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
+            raise PlaylistError(f"{network_error_context}: {exc}") from exc
+
     def _fetch_playlists_page(
         self, access_token: str, page_token: str | None
     ) -> dict[str, Any]:
@@ -269,26 +298,12 @@ class YouTubePlaylistGateway:
             params["pageToken"] = page_token
 
         url = f"{self.PLAYLISTS_URL}?{urlencode(params)}"
-        request = Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "application/json",
-            },
-            method="GET",
+        return self._get_json(
+            url=url,
+            access_token=access_token,
+            error_context="No se pudieron obtener las listas de reproducción",
+            network_error_context="Error de red o formato al consultar listas",
         )
-
-        try:
-            with urlopen(request, timeout=self._timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            raise_for_youtube_http_error(
-                exc, "No se pudieron obtener las listas de reproducción"
-            )
-        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise PlaylistError(
-                f"Error de red o formato al consultar listas: {exc}"
-            ) from exc
 
     def _fetch_playlist_items_page(
         self, access_token: str, playlist_id: str, page_token: str | None
@@ -302,26 +317,12 @@ class YouTubePlaylistGateway:
             params["pageToken"] = page_token
 
         url = f"{self.PLAYLIST_ITEMS_URL}?{urlencode(params)}"
-        request = Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Accept": "application/json",
-            },
-            method="GET",
+        return self._get_json(
+            url=url,
+            access_token=access_token,
+            error_context=f"No se pudieron leer las canciones de la lista '{playlist_id}'",
+            network_error_context="Error de red o formato al leer canciones de la lista",
         )
-
-        try:
-            with urlopen(request, timeout=self._timeout) as response:
-                return json.loads(response.read().decode("utf-8"))
-        except HTTPError as exc:
-            raise_for_youtube_http_error(
-                exc, f"No se pudieron leer las canciones de la lista '{playlist_id}'"
-            )
-        except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise PlaylistError(
-                f"Error de red o formato al leer canciones de la lista: {exc}"
-            ) from exc
 
     @staticmethod
     def _parse_playlist(item: dict[str, Any]) -> PlaylistSummary:
@@ -354,10 +355,18 @@ class YouTubePlaylistGateway:
         channel_title = str(snippet.get("videoOwnerChannelTitle", "")).strip()
         canonical_key = build_youtube_canonical_key(title, channel_title)
 
+        raw_position = snippet.get("position")
+        position: int | None = None
+        if isinstance(raw_position, int) and not isinstance(raw_position, bool):
+            position = raw_position
+        elif isinstance(raw_position, str) and raw_position.isdigit():
+            position = int(raw_position)
+
         return PlaylistItem(
             video_id=video_id,
             title=title,
             channel_title=channel_title,
             canonical_key=canonical_key,
             playlist_item_id=str(item.get("id", "")).strip(),
+            position=position,
         )

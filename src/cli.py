@@ -24,8 +24,14 @@ from src.playlist_deduplicator import (
     format_deduplication_result,
 )
 from src.playlist_importer import import_csv_to_playlist, sync_cache_from_account
+from src.playlist_mutations import delete_playlist_with_cache
 from src.playlist_presenter import format_playlists_table, sort_playlists
 from src.playlist_stats import analyze_playlist_items, format_playlist_stats
+from src.playlist_upgrader import (
+    build_upgrade_plan,
+    execute_upgrade_plan,
+    format_upgrade_result,
+)
 from src.ports import PlaylistGateway
 from src.session_runner import ConsoleExecutionObserver, SessionLifecycle
 from src.track_cache import TrackCacheRepository
@@ -78,18 +84,42 @@ def _resolve_playlist_target(
     session: AuthSession,
     playlist_gateway: PlaylistGateway,
     args: argparse.Namespace,
-) -> tuple[str, str]:
-    """Resuelve (playlist_id, playlist_title) desde --id o --name."""
+) -> tuple[str, str, bool]:
+    """Resuelve (playlist_id, playlist_title, title_resolved) desde --id o --name."""
     playlists = playlist_gateway.list_playlists(session)
     if args.playlist_id:
         match = next(
             (p for p in playlists if p.playlist_id == args.playlist_id), None
         )
-        title = match.title if match is not None else args.playlist_id
-        return args.playlist_id, title
+        if match is not None:
+            return args.playlist_id, match.title, True
+        return args.playlist_id, args.playlist_id, False
 
     match = find_unique_playlist_by_name(playlists, args.name)
-    return match.playlist_id, match.title
+    return match.playlist_id, match.title, True
+
+
+def _record_cache_update_status(
+    observer: ConsoleExecutionObserver,
+    cache_path: Path,
+    cache_exists: bool,
+    updated_count: int,
+) -> None:
+    if not cache_exists:
+        observer.record(
+            "CACHE",
+            f"No existe caché local en '{cache_path}'; no se realizaron cambios.",
+        )
+    elif updated_count > 0:
+        observer.record(
+            "CACHE",
+            f"Actualizadas {updated_count} entradas en '{cache_path}'.",
+        )
+    else:
+        observer.record(
+            "CACHE",
+            f"Sin cambios necesarios en la caché local '{cache_path}'.",
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -150,6 +180,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Borra una lista de reproducción por ID o por nombre.",
     )
     _add_playlist_target_arguments(delete_parser, "borrar")
+    _add_cache_argument(delete_parser)
 
     # Subcomando: sync-cache
     sync_parser = subparsers.add_parser(
@@ -227,6 +258,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     _add_cache_argument(dedup_parser)
 
+    # Subcomando: upgrade-to-audio
+    upgrade_parser = subparsers.add_parser(
+        "upgrade-to-audio",
+        help="Sustituye videoclips por pistas de audio oficial (simulación por defecto).",
+    )
+    _add_playlist_target_arguments(upgrade_parser, "actualizar")
+    upgrade_parser.add_argument(
+        "--search-engine",
+        type=SearchEngine,
+        choices=list(SearchEngine),
+        default=SearchEngine.YTMUSIC,
+        help="Motor de búsqueda de audio oficial: ytmusic (defecto, 0 cuota) u official.",
+    )
+    upgrade_parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Número máximo de sustituciones aplicables en esta ejecución.",
+    )
+    upgrade_parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Ejecuta las sustituciones reales en YouTube (sin este flag solo simula).",
+    )
+    _add_cache_argument(upgrade_parser)
+
     return parser.parse_args(argv)
 
 
@@ -270,17 +327,49 @@ def _cmd_delete_playlist(
     args: argparse.Namespace,
     observer: ConsoleExecutionObserver,
 ) -> None:
-    if args.playlist_id:
-        target_id = args.playlist_id
-        target_label = f"ID '{target_id}'"
-    else:
-        playlists = playlist_gateway.list_playlists(session)
-        match = find_unique_playlist_by_name(playlists, args.name)
-        target_id = match.playlist_id
-        target_label = f"'{match.title}' (ID: {target_id})"
+    target_id, target_title, title_resolved = _resolve_playlist_target(
+        session, playlist_gateway, args
+    )
+    target_label = (
+        f"'{target_title}' (ID: {target_id})"
+        if title_resolved
+        else f"ID '{target_id}'"
+    )
 
-    playlist_gateway.delete_playlist(session, target_id)
+    cache_exists = args.cache.exists()
+    cache = TrackCacheRepository(args.cache) if cache_exists else None
+
+    updated_entries = delete_playlist_with_cache(
+        session=session,
+        playlist_gateway=playlist_gateway,
+        playlist_id=target_id,
+        playlist_title=target_title if title_resolved else None,
+        cache=cache,
+        auto_save=True,
+    )
     observer.record("DELETE", f"Lista borrada correctamente: {target_label}")
+
+    if not cache_exists:
+        observer.record(
+            "CACHE",
+            f"No existe caché local en '{args.cache}'; no se realizaron cambios.",
+        )
+    elif not title_resolved:
+        observer.record(
+            "CACHE",
+            f"No se pudo resolver el título para ID '{target_id}'; "
+            f"no se modificó '{args.cache}'.",
+        )
+    elif updated_entries > 0:
+        observer.record(
+            "CACHE",
+            f"Eliminada '{target_title}' de {updated_entries} entradas en '{args.cache}'.",
+        )
+    else:
+        observer.record(
+            "CACHE",
+            f"'{target_title}' no aparecía en ninguna entrada de '{args.cache}'.",
+        )
 
 
 def _cmd_sync_cache(
@@ -346,7 +435,7 @@ def _cmd_playlist_stats(
     args: argparse.Namespace,
     observer: ConsoleExecutionObserver,
 ) -> None:
-    target_id, target_title = _resolve_playlist_target(
+    target_id, target_title, _ = _resolve_playlist_target(
         session, playlist_gateway, args
     )
     items = playlist_gateway.list_playlist_items(session, target_id)
@@ -372,10 +461,11 @@ def _cmd_remove_duplicates(
     args: argparse.Namespace,
     observer: ConsoleExecutionObserver,
 ) -> None:
-    target_id, target_title = _resolve_playlist_target(
+    target_id, target_title, _ = _resolve_playlist_target(
         session, playlist_gateway, args
     )
     items = playlist_gateway.list_playlist_items(session, target_id)
+    cache_exists = args.cache.exists()
     cache = TrackCacheRepository(args.cache)
     plan = build_deduplication_plan(
         playlist_title=target_title,
@@ -388,6 +478,7 @@ def _cmd_remove_duplicates(
         playlist_gateway=playlist_gateway,
         plan=plan,
         apply=args.apply,
+        cache=cache if cache_exists else None,
     )
 
     if not result.applied:
@@ -404,9 +495,76 @@ def _cmd_remove_duplicates(
             f"{result.deleted_count} eliminados, {len(result.failed)} errores.",
             status=status,
         )
+        _record_cache_update_status(
+            observer, args.cache, cache_exists, result.cache_updated_count
+        )
 
     print()
     print(format_deduplication_result(result))
+    print()
+
+
+def _cmd_upgrade_to_audio(
+    session: AuthSession,
+    playlist_gateway: PlaylistGateway,
+    args: argparse.Namespace,
+    observer: ConsoleExecutionObserver,
+) -> None:
+    if args.limit is not None and args.limit <= 0:
+        raise PlaylistError("El valor de --limit debe ser un entero mayor que 0.")
+
+    search_gateway = build_search_gateway(args.search_engine, audio_only=True)
+    target_id, target_title, _ = _resolve_playlist_target(
+        session, playlist_gateway, args
+    )
+    items = playlist_gateway.list_playlist_items(session, target_id)
+    cache_exists = args.cache.exists()
+    cache = TrackCacheRepository(args.cache)
+
+    plan = build_upgrade_plan(
+        session=session,
+        playlist_id=target_id,
+        playlist_title=target_title,
+        items=items,
+        cache=cache,
+        search_gateway=search_gateway,
+        search_engine=args.search_engine,
+        limit=args.limit,
+        observer=observer,
+    )
+    result = execute_upgrade_plan(
+        session=session,
+        playlist_gateway=playlist_gateway,
+        plan=plan,
+        apply=args.apply,
+        cache=cache if cache_exists else None,
+        observer=observer,
+    )
+
+    if not result.applied:
+        observer.record(
+            "UPGRADE",
+            f"Simulación para '{plan.playlist_title}': "
+            f"{len(plan.upgrades)} sustituciones seguras, "
+            f"{len(plan.skipped)} omitidos.",
+        )
+    else:
+        has_issues = result.quota_exceeded or bool(result.partial_upgrades)
+        status = StepStatus.ERROR if has_issues else StepStatus.OK
+        observer.record(
+            "UPGRADE",
+            f"Actualización en '{plan.playlist_title}': "
+            f"{result.upgraded_count} sustituidas, "
+            f"{len(result.partial_upgrades)} parciales, "
+            f"{len(result.failed)} errores.",
+            status=status,
+        )
+        _record_cache_update_status(
+            observer, args.cache, cache_exists, result.cache_updated_count
+        )
+
+    print()
+    print(format_upgrade_result(result))
     print()
 
 
@@ -418,6 +576,7 @@ COMMAND_HANDLERS: dict[str, CommandHandler] = {
     "import-csv": _cmd_import_csv,
     "playlist-stats": _cmd_playlist_stats,
     "remove-duplicates": _cmd_remove_duplicates,
+    "upgrade-to-audio": _cmd_upgrade_to_audio,
 }
 
 

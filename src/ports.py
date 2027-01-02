@@ -22,9 +22,12 @@ class AuthGateway(Protocol):
 
 
 class ExecutionObserver(Protocol):
-    def record(self, step: str, detail: str, status: StepStatus = StepStatus.OK) -> None:
+    def record(
+        self, step: str, detail: str, status: StepStatus = StepStatus.OK
+    ) -> None:
         ...
-        
+
+
 class PlaylistGateway(Protocol):
     def list_playlists(self, session: AuthSession) -> list[PlaylistSummary]:
         ...
@@ -43,7 +46,11 @@ class PlaylistGateway(Protocol):
         ...
 
     def add_track_to_playlist(
-        self, session: AuthSession, playlist_id: str, video_id: str
+        self,
+        session: AuthSession,
+        playlist_id: str,
+        video_id: str,
+        position: int | None = None,
     ) -> None:
         ...
 
@@ -58,6 +65,7 @@ class TrackSearchGateway(Protocol):
         self, session: AuthSession, artist: str, title: str
     ) -> TrackSearchResult | None:
         ...
+
 
 class AudioVerificationGateway(Protocol):
     def verify_is_audio(self, video_id: str) -> bool | None:

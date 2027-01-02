@@ -10,12 +10,37 @@ from urllib.request import Request, urlopen
 from src.domain import AuthSession, PlaylistError, SearchEngine, TrackSearchResult
 from src.ports import AudioVerificationGateway, TrackSearchGateway
 from src.track_normalizer import (
+    build_canonical_key,
+    detect_special_version,
     infer_is_audio,
     is_topic_channel,
     normalize_artist,
     normalize_title,
 )
 from src.youtube_playlists import raise_for_youtube_http_error
+
+_YTMUSIC_BASE_ERRORS: tuple[type[BaseException], ...] = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    RuntimeError,
+)
+
+
+def _create_ytmusic_client(
+    feature_hint: str,
+) -> tuple[Any, tuple[type[BaseException], ...]]:
+    """Carga ytmusicapi bajo demanda devolviendo cliente y tupla de errores recuperables."""
+    try:
+        from ytmusicapi import YTMusic
+        from ytmusicapi.exceptions import YTMusicError
+    except ImportError as exc:
+        raise PlaylistError(
+            f"Para usar '{feature_hint}' activa tu entorno virtual e instala "
+            "la librería: 'source .venv/bin/activate && pip install ytmusicapi'."
+        ) from exc
+    return YTMusic(), (*_YTMUSIC_BASE_ERRORS, YTMusicError)
 
 
 def score_official_candidate(
@@ -69,8 +94,11 @@ class OfficialYouTubeTrackSearchGateway:
 
     SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 
-    def __init__(self, timeout_seconds: float = 10.0) -> None:
+    def __init__(
+        self, timeout_seconds: float = 10.0, *, audio_only: bool = False
+    ) -> None:
         self._timeout = timeout_seconds
+        self._audio_only = audio_only
 
     def search_track(
         self, session: AuthSession, artist: str, title: str
@@ -106,11 +134,16 @@ class OfficialYouTubeTrackSearchGateway:
                 f"Error de red o formato al buscar '{artist} - {title}': {exc}"
             ) from exc
 
-        return self._pick_best_candidate(payload.get("items", []), artist, title)
+        return self._pick_best_candidate(
+            payload.get("items", []), artist, title, audio_only=self._audio_only
+        )
 
     @staticmethod
     def _pick_best_candidate(
-        items: list[dict[str, Any]], artist: str, title: str
+        items: list[dict[str, Any]],
+        artist: str,
+        title: str,
+        audio_only: bool = False,
     ) -> TrackSearchResult | None:
         best_result: TrackSearchResult | None = None
         best_score = -10_000
@@ -122,6 +155,12 @@ class OfficialYouTubeTrackSearchGateway:
             snippet = item.get("snippet", {})
             cand_title = html.unescape(str(snippet.get("title", "")).strip())
             cand_channel = html.unescape(str(snippet.get("channelTitle", "")).strip())
+
+            if audio_only and (
+                not is_topic_channel(cand_channel)
+                or detect_special_version(cand_title) is not None
+            ):
+                continue
 
             score, is_audio = score_official_candidate(
                 cand_title, cand_channel, artist, title
@@ -142,18 +181,17 @@ class OfficialYouTubeTrackSearchGateway:
 class YTMusicTrackSearchGateway:
     """Buscador con ytmusicapi (0 unidades de cuota). Prioriza 'songs' antes que 'videos'."""
 
-    def __init__(self, client: Any | None = None) -> None:
+    def __init__(
+        self, client: Any | None = None, *, audio_only: bool = False
+    ) -> None:
+        self._audio_only = audio_only
         if client is not None:
             self._client = client
+            self._recoverable_errors = _YTMUSIC_BASE_ERRORS
             return
-        try:
-            from ytmusicapi import YTMusic
-        except ImportError as exc:
-            raise PlaylistError(
-                "Para usar '--search-engine ytmusic' activa tu entorno virtual e instala "
-                "la librería: 'source .venv/bin/activate && pip install ytmusicapi'."
-            ) from exc
-        self._client = YTMusic()
+        self._client, self._recoverable_errors = _create_ytmusic_client(
+            "--search-engine ytmusic"
+        )
 
     def search_track(
         self, session: AuthSession, artist: str, title: str
@@ -162,27 +200,42 @@ class YTMusicTrackSearchGateway:
 
         # 1. Prioridad absoluta: pistas de audio oficiales (songs)
         audio_match = self._search_with_filter(
-            query, "songs", is_audio=True, target_artist=artist
+            query,
+            "songs",
+            is_audio=True,
+            target_artist=artist,
+            target_title=title,
         )
-        if audio_match is not None:
+        if audio_match is not None or self._audio_only:
             return audio_match
 
         # 2. Fallback: videoclip si no existe pista de audio
         return self._search_with_filter(
-            query, "videos", is_audio=False, target_artist=artist
+            query,
+            "videos",
+            is_audio=False,
+            target_artist=artist,
+            target_title=title,
         )
 
     def _search_with_filter(
-        self, query: str, search_filter: str, is_audio: bool, target_artist: str
+        self,
+        query: str,
+        search_filter: str,
+        is_audio: bool,
+        target_artist: str,
+        target_title: str,
     ) -> TrackSearchResult | None:
         try:
             results = self._client.search(query, filter=search_filter, limit=5)
-        except Exception as exc:
+        except self._recoverable_errors as exc:
             raise PlaylistError(
                 f"Error en búsqueda ytmusicapi para '{query}': {exc}"
             ) from exc
 
+        target_key = build_canonical_key(target_artist, target_title)
         norm_target_artist = normalize_artist(target_artist)
+        artist_match: TrackSearchResult | None = None
         fallback: TrackSearchResult | None = None
 
         for item in results or []:
@@ -198,6 +251,9 @@ class YTMusicTrackSearchGateway:
                 if isinstance(a, dict) and a.get("name")
             )
 
+            if self._audio_only and detect_special_version(found_title) is not None:
+                continue
+
             candidate = TrackSearchResult(
                 video_id=video_id,
                 title=found_title,
@@ -209,40 +265,35 @@ class YTMusicTrackSearchGateway:
             if fallback is None:
                 fallback = candidate
 
-            if norm_target_artist and norm_target_artist in normalize_artist(
-                artist_names
+            if (
+                target_key
+                and build_canonical_key(artist_names, found_title) == target_key
             ):
                 return candidate
 
-        return fallback
+            if (
+                artist_match is None
+                and norm_target_artist
+                and norm_target_artist in normalize_artist(artist_names)
+            ):
+                artist_match = candidate
+
+        return artist_match or fallback
 
 
 class YTMusicAudioVerifier:
     """Verifica si un video_id es pista de audio oficial (ATV) usando ytmusicapi."""
 
     _AUDIO_VIDEO_TYPE = "MUSIC_VIDEO_TYPE_ATV"
-    _BASE_ERRORS: tuple[type[BaseException], ...] = (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-    )
 
     def __init__(self, client: Any | None = None) -> None:
-        self._recoverable_errors = self._BASE_ERRORS
         if client is not None:
             self._client = client
+            self._recoverable_errors = _YTMUSIC_BASE_ERRORS
             return
-        try:
-            from ytmusicapi import YTMusic
-            from ytmusicapi.exceptions import YTMusicError
-        except ImportError as exc:
-            raise PlaylistError(
-                "Para usar '--verify-audio' activa tu entorno virtual e instala "
-                "la librería: 'source .venv/bin/activate && pip install ytmusicapi'."
-            ) from exc
-        self._client = YTMusic()
-        self._recoverable_errors = (*self._BASE_ERRORS, YTMusicError)
+        self._client, self._recoverable_errors = _create_ytmusic_client(
+            "--verify-audio"
+        )
 
     def verify_is_audio(self, video_id: str) -> bool | None:
         try:
@@ -264,10 +315,12 @@ class YTMusicAudioVerifier:
         return music_video_type == self._AUDIO_VIDEO_TYPE
 
 
-def build_search_gateway(engine: SearchEngine) -> TrackSearchGateway:
+def build_search_gateway(
+    engine: SearchEngine, *, audio_only: bool = False
+) -> TrackSearchGateway:
     if engine == SearchEngine.YTMUSIC:
-        return YTMusicTrackSearchGateway()
-    return OfficialYouTubeTrackSearchGateway()
+        return YTMusicTrackSearchGateway(audio_only=audio_only)
+    return OfficialYouTubeTrackSearchGateway(audio_only=audio_only)
 
 
 def build_audio_verifier() -> AudioVerificationGateway:

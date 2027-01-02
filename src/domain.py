@@ -46,7 +46,8 @@ class ExecutionRecord:
     step: str
     detail: str
     status: StepStatus = StepStatus.OK
-    
+
+
 class PlaylistError(Exception):
     """Error al consultar o gestionar listas de reproducción."""
 
@@ -65,7 +66,8 @@ class PlaylistSummary:
     item_count: int
     privacy_status: str
     published_at: str
-    
+
+
 class PlaylistPrivacy(str, Enum):
     PRIVATE = "private"
     UNLISTED = "unlisted"
@@ -99,7 +101,8 @@ def find_unique_playlist_by_name(
         )
 
     return matches[0]
-    
+
+
 class QuotaExceededError(PlaylistError):
     """Error lanzado cuando se agota la cuota diaria de YouTube Data API v3."""
 
@@ -116,6 +119,7 @@ class PlaylistItem:
     channel_title: str
     canonical_key: str
     playlist_item_id: str = ""
+    position: int | None = None
 
 
 @dataclass(frozen=True)
